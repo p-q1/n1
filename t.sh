@@ -435,6 +435,10 @@ EOF
     open_firewall_host() {
         enable_ip_forward
         iptables -F 2>/dev/null || true
+        iptables -t nat -F 2>/dev/null || true
+        iptables -t mangle -F 2>/dev/null || true
+        iptables -X 2>/dev/null || true
+        iptables -t nat -X 2>/dev/null || true
         iptables -P INPUT ACCEPT 2>/dev/null || true
         iptables -P FORWARD ACCEPT 2>/dev/null || true
         iptables -P OUTPUT ACCEPT 2>/dev/null || true
@@ -586,7 +590,6 @@ router ospf
  passive-interface default
  network $GRE_NET area 0
  network $BR_RTR_NET20 area 0
- network $BR_FW_NET20 area 0
 !
 line vty
 !
@@ -601,7 +604,7 @@ service integrated-vtysh-config
 !
 interface ens19
  ip ospf network point-to-point
- no ospf passive
+ no ip ospf passive
 !
 router ospf
  ospf router-id ${BR_FW_ENS19%/*}
@@ -618,6 +621,19 @@ EOF
         systemctl enable frr >/dev/null 2>&1 || true
         run "systemctl restart frr"
         sleep 3
+
+        if systemctl is-active --quiet frr; then
+            echo "[+] FRR запущен"
+        else
+            echo "[!] FRR НЕ запустился:"
+            journalctl -u frr -n 30 --no-pager 2>/dev/null || true
+        fi
+
+        if command -v vtysh >/dev/null 2>&1; then
+            echo "[*] OSPF neighbors на $(hostname -s):"
+            vtysh -c 'show ip ospf neighbor' 2>/dev/null || true
+        fi
+
         hist "nano /etc/frr/frr.conf"
     }
 
@@ -867,7 +883,13 @@ EOF
         setup_iface_static ens20 "$BR_FW_ENS20"
         restart_network
         ip link set ens20 up 2>/dev/null || true
-        setup_nat ens19
+
+        # BR-FW - это межсетевой экран между двумя внутренними сетями.
+        # NAT здесь НЕ нужен: MASQUERADE делает BR-RTR при выходе в ISP.
+        # Если делать MASQUERADE на BR-FW, ломается DNAT на BR-RTR и
+        # симметричность обмена HQ <-> BR-SRV.
+        open_firewall_host
+
         setup_ospf br-fw
         setup_timezone
     }

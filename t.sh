@@ -24,7 +24,7 @@ main() {
 
     local HQ_RTR_ENS19="172.16.1.2/28"
     local HQ_RTR_TRUNK_IF="ens20"
-    local HQ_RTR_CLI_IF="ens21"            # ИСПРАВЛЕНО: было ens20
+    local HQ_RTR_CLI_IF="ens21"
     local HQ_RTR_VLAN100="192.168.100.1/27"
     local HQ_RTR_VLAN200="192.168.200.1/28"
     local HQ_RTR_VLAN999="192.168.99.1/29"
@@ -177,7 +177,6 @@ main() {
             VLAN_HQ_SRV=$(ask "VLAN ID для HQ-SRV" "$VLAN_HQ_SRV")
             VLAN_HQ_CLI=$(ask "VLAN ID для HQ-CLI" "$VLAN_HQ_CLI")
             local SAME_IF
-            # ИСПРАВЛЕНО: default = "н" — HQ-CLI и HQ-SRV в разных vmbr
             SAME_IF=$(ask_yn "SRV и клиент на один интерфейс? (д/н)" "н")
             if [ "$SAME_IF" = "y" ]; then
                 HQ_RTR_CLI_IF="$HQ_RTR_TRUNK_IF"
@@ -368,7 +367,6 @@ EOF
         ip -br a
     }
 
-    # ДОБАВЛЕНО: явная проверка, что все VLAN поднялись с IP
     verify_vlans() {
         local missing=0
         local -a vlan_ifaces=("$@")
@@ -395,27 +393,41 @@ EOF
     }
 
     enable_ip_forward() {
-        for f in /etc/net/sysctl.conf /etc/sysctl.conf; do
-            if [ -f "$f" ] && grep -q '^[[:space:]]*net.ipv4.ip_forward' "$f"; then
-                sed -i -E 's/^[[:space:]]*net\.ipv4\.ip_forward.*/net.ipv4.ip_forward = 1/' "$f"
-            else
-                echo 'net.ipv4.ip_forward = 1' >> "$f"
+        local SYSCTL_FILE="/etc/net/sysctl.conf"
+        mkdir -p /etc/net
+        [ -f "$SYSCTL_FILE" ] || : > "$SYSCTL_FILE"
+
+        sed -i -E '/^[[:space:]]*net\.ipv4\.ip_forward[[:space:]]*=/d' "$SYSCTL_FILE"
+        sed -i -E '/^[[:space:]]*net\.ipv4\.conf\.all\.rp_filter[[:space:]]*=/d' "$SYSCTL_FILE"
+        sed -i -E '/^[[:space:]]*net\.ipv4\.conf\.default\.rp_filter[[:space:]]*=/d' "$SYSCTL_FILE"
+
+        cat >> "$SYSCTL_FILE" <<'EOF'
+net.ipv4.ip_forward = 1
+net.ipv4.conf.all.rp_filter = 2
+net.ipv4.conf.default.rp_filter = 2
+EOF
+
+        if [ -f /etc/sysctl.conf ] && [ ! -L /etc/sysctl.conf ]; then
+            if ! grep -q 'net.ipv4.ip_forward' /etc/sysctl.conf 2>/dev/null; then
+                echo 'net.ipv4.ip_forward = 1' >> /etc/sysctl.conf
             fi
-            if [ -f "$f" ] && grep -q '^[[:space:]]*net.ipv4.conf.all.rp_filter' "$f"; then
-                sed -i -E 's/^[[:space:]]*net\.ipv4\.conf\.all\.rp_filter.*/net.ipv4.conf.all.rp_filter = 2/' "$f"
-            else
-                echo 'net.ipv4.conf.all.rp_filter = 2' >> "$f"
-            fi
-            if [ -f "$f" ] && grep -q '^[[:space:]]*net.ipv4.conf.default.rp_filter' "$f"; then
-                sed -i -E 's/^[[:space:]]*net\.ipv4\.conf\.default\.rp_filter.*/net.ipv4.conf.default.rp_filter = 2/' "$f"
-            else
-                echo 'net.ipv4.conf.default.rp_filter = 2' >> "$f"
-            fi
-        done
+        fi
+
         sysctl -w net.ipv4.ip_forward=1 >/dev/null 2>&1 || true
         sysctl -w net.ipv4.conf.all.rp_filter=2 >/dev/null 2>&1 || true
         sysctl -w net.ipv4.conf.default.rp_filter=2 >/dev/null 2>&1 || true
-        sysctl -p /etc/net/sysctl.conf >/dev/null 2>&1 || true
+
+        for iface in /proc/sys/net/ipv4/conf/*/rp_filter; do
+            local d n
+            d=$(dirname "$iface")
+            n=$(basename "$d")
+            case "$n" in
+                all|default) continue ;;
+            esac
+            sysctl -w "net.ipv4.conf.${n}.rp_filter=2" >/dev/null 2>&1 || true
+        done
+
+        sysctl -p "$SYSCTL_FILE" >/dev/null 2>&1 || true
         hist "nano /etc/net/sysctl.conf"
         hist "sysctl -p"
     }
@@ -426,25 +438,62 @@ EOF
         iptables -P INPUT ACCEPT 2>/dev/null || true
         iptables -P FORWARD ACCEPT 2>/dev/null || true
         iptables -P OUTPUT ACCEPT 2>/dev/null || true
-        mkdir -p /etc/sysconfig
+        mkdir -p /etc/sysconfig /etc/iptables
         iptables-save > /etc/sysconfig/iptables 2>/dev/null || true
+        iptables-save > /etc/iptables/iptables.rules 2>/dev/null || true
     }
 
     setup_nat() {
         local out_iface="$1"
+
+        for svc in firewalld ufw nftables; do
+            if systemctl list-unit-files 2>/dev/null | grep -q "^${svc}\.service"; then
+                systemctl stop "$svc" 2>/dev/null || true
+                systemctl disable "$svc" 2>/dev/null || true
+            fi
+        done
+
         enable_ip_forward
 
-        iptables -F
-        iptables -t nat -F
+        iptables -F 2>/dev/null || true
+        iptables -t nat -F 2>/dev/null || true
+        iptables -t mangle -F 2>/dev/null || true
+        iptables -X 2>/dev/null || true
+        iptables -t nat -X 2>/dev/null || true
+
         iptables -P INPUT ACCEPT
         iptables -P FORWARD ACCEPT
         iptables -P OUTPUT ACCEPT
 
-        run "iptables -t nat -A POSTROUTING -o $out_iface -j MASQUERADE"
-        mkdir -p /etc/sysconfig
-        run "iptables-save > /etc/sysconfig/iptables"
-        systemctl enable iptables >/dev/null 2>&1 || true
-        systemctl restart iptables >/dev/null 2>&1 || true
+        iptables -t nat -A POSTROUTING -o "$out_iface" -j MASQUERADE
+        iptables -A FORWARD -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
+        iptables -A FORWARD -j ACCEPT
+
+        mkdir -p /etc/sysconfig /etc/iptables
+        iptables-save > /etc/sysconfig/iptables
+        iptables-save > /etc/iptables/iptables.rules
+
+        if systemctl list-unit-files 2>/dev/null | grep -q '^iptables\.service'; then
+            systemctl enable iptables >/dev/null 2>&1 || true
+        else
+            cat > /etc/systemd/system/iptables-restore.service <<'EOF'
+[Unit]
+Description=Restore iptables rules
+After=network-pre.target
+Before=network.target
+
+[Service]
+Type=oneshot
+ExecStart=/bin/sh -c 'iptables-restore < /etc/sysconfig/iptables'
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target
+EOF
+            systemctl daemon-reload
+            systemctl enable iptables-restore.service >/dev/null 2>&1 || true
+            systemctl start iptables-restore.service >/dev/null 2>&1 || true
+        fi
     }
 
     setup_sudo_user() {
@@ -596,7 +645,6 @@ CHROOT=""
 DHCPDARGS="vlan$VLAN_HQ_CLI"
 EOF
 
-        # ДОБАВЛЕНО: явная проверка, что интерфейс dhcpd существует и имеет IP
         local dhcp_if="vlan$VLAN_HQ_CLI"
         local vlan_ready=0
         for i in {1..15}; do
@@ -608,7 +656,7 @@ EOF
             sleep 1
         done
         if [ "$vlan_ready" -eq 0 ]; then
-            echo "ERROR: интерфейс $dhcp_if не поднят или без IPv4 — dhcpd не запустится."
+            echo "ERROR: интерфейс $dhcp_if не поднят или без IPv4 - dhcpd не запустится."
             echo "Подсказка: проверьте, что HQ-RTR_CLI_IF = $HQ_RTR_CLI_IF (должен совпадать"
             echo "с интерфейсом, подключённым к бриджу, где сидит HQ-CLI)."
             echo "Текущее состояние:"
@@ -708,7 +756,7 @@ EOF
         2026112301 12H 1H 1W 1D )
     IN  NS  ns.au-team.irpo.
 ${BR_RTR_ENS20##*.}      IN  PTR br-rtr.au-team.irpo.
-${BR_FW_ENS19##*.}      IN  PTR br-fw.au-team.irpo.
+${BR_FW_ENS19##*.}       IN  PTR br-fw.au-team.irpo.
 EOF
 
         chown root:named "$BDIR/zone/"* 2>/dev/null || true
@@ -750,6 +798,14 @@ EOF
         setup_iface_static ens20 "$ISP_ENS20"
         setup_iface_static ens21 "$ISP_ENS21"
         restart_network
+
+        local ACTUAL_EXT
+        ACTUAL_EXT=$(ip route show default 2>/dev/null | awk '/default/{print $5; exit}')
+        if [ -n "$ACTUAL_EXT" ] && [ "$ACTUAL_EXT" != "$ISP_EXT_IF" ]; then
+            echo "[!] Default route via $ACTUAL_EXT, switching NAT to it"
+            ISP_EXT_IF="$ACTUAL_EXT"
+        fi
+
         setup_nat "$ISP_EXT_IF"
         setup_timezone
     }
@@ -759,13 +815,11 @@ EOF
         setup_iface_static ens19 "$HQ_RTR_ENS19" "${ISP_ENS20%/*}"
         echo "nameserver $DNS_FWD1" > /etc/net/ifaces/ens19/resolv.conf
 
-        # Транки: SRV/MGMT всегда на HQ_RTR_TRUNK_IF, клиент — на HQ_RTR_CLI_IF
         setup_iface_trunk "$HQ_RTR_TRUNK_IF"
         if [ "$HQ_RTR_CLI_IF" != "$HQ_RTR_TRUNK_IF" ]; then
             setup_iface_trunk "$HQ_RTR_CLI_IF"
         fi
 
-        # VLAN-интерфейсы
         setup_iface_vlan "vlan$VLAN_HQ_SRV" "$HQ_RTR_TRUNK_IF" "$VLAN_HQ_SRV" "$HQ_RTR_VLAN100"
         setup_iface_vlan "vlan$VLAN_HQ_CLI" "$HQ_RTR_CLI_IF" "$VLAN_HQ_CLI" "$HQ_RTR_VLAN200"
         setup_iface_vlan "vlan$VLAN_MGMT"   "$HQ_RTR_TRUNK_IF" "$VLAN_MGMT"   "$HQ_RTR_VLAN999"
@@ -774,9 +828,8 @@ EOF
 
         restart_network
 
-        # ДОБАВЛЕНО: явная проверка, что все VLAN поднялись
         verify_vlans "vlan$VLAN_HQ_SRV" "vlan$VLAN_HQ_CLI" "vlan$VLAN_MGMT" || {
-            echo "!!! VLAN не поднялись — dhcpd и OSPF могут работать некорректно !!!"
+            echo "!!! VLAN не поднялись - dhcpd и OSPF могут работать некорректно !!!"
         }
 
         setup_nat ens19
@@ -824,7 +877,7 @@ EOF
         setup_iface_trunk ens19
         setup_iface_vlan "vlan$VLAN_HQ_SRV" ens19 "$VLAN_HQ_SRV" "$HQ_SRV_ADDR" "${HQ_RTR_VLAN100%/*}" "static"
         restart_network
-        verify_vlans "vlan$VLAN_HQ_SRV" || echo "!!! VLAN на HQ-SRV не поднялся — DNS/веб не будут доступны !!!"
+        verify_vlans "vlan$VLAN_HQ_SRV" || echo "!!! VLAN на HQ-SRV не поднялся - DNS/веб не будут доступны !!!"
         open_firewall_host
         setup_sudo_user sshuser 2027 wheel
         setup_ssh "$SSH_PORT" sshuser

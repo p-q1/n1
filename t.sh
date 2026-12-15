@@ -24,7 +24,7 @@ main() {
 
     local HQ_RTR_ENS19="172.16.1.2/28"
     local HQ_RTR_TRUNK_IF="ens20"
-    local HQ_RTR_CLI_IF="ens20"
+    local HQ_RTR_CLI_IF="ens21"            # ИСПРАВЛЕНО: было ens20
     local HQ_RTR_VLAN100="192.168.100.1/27"
     local HQ_RTR_VLAN200="192.168.200.1/28"
     local HQ_RTR_VLAN999="192.168.99.1/29"
@@ -177,7 +177,8 @@ main() {
             VLAN_HQ_SRV=$(ask "VLAN ID для HQ-SRV" "$VLAN_HQ_SRV")
             VLAN_HQ_CLI=$(ask "VLAN ID для HQ-CLI" "$VLAN_HQ_CLI")
             local SAME_IF
-            SAME_IF=$(ask_yn "SRV и клиент на один интерфейс? (д/н)" "д")
+            # ИСПРАВЛЕНО: default = "н" — HQ-CLI и HQ-SRV в разных vmbr
+            SAME_IF=$(ask_yn "SRV и клиент на один интерфейс? (д/н)" "н")
             if [ "$SAME_IF" = "y" ]; then
                 HQ_RTR_CLI_IF="$HQ_RTR_TRUNK_IF"
             else
@@ -367,6 +368,32 @@ EOF
         ip -br a
     }
 
+    # ДОБАВЛЕНО: явная проверка, что все VLAN поднялись с IP
+    verify_vlans() {
+        local missing=0
+        local -a vlan_ifaces=("$@")
+        local vif
+        for vif in "${vlan_ifaces[@]}"; do
+            if ! ip link show "$vif" >/dev/null 2>&1; then
+                echo "ERROR: VLAN интерфейс $vif НЕ СОЗДАН"
+                missing=$((missing + 1))
+            elif ! ip -4 addr show "$vif" 2>/dev/null | grep -q inet; then
+                echo "WARNING: VLAN интерфейс $vif есть, но БЕЗ IPv4"
+                missing=$((missing + 1))
+            else
+                echo "OK: VLAN $vif поднят с IPv4"
+            fi
+        done
+        if [ "$missing" -gt 0 ]; then
+            echo "--- Диагностика ---"
+            echo "Родительские интерфейсы:"
+            ip -br link show 2>/dev/null || true
+            echo "Журнал network:"
+            journalctl -u network --no-pager -n 25 2>/dev/null || true
+        fi
+        return "$missing"
+    }
+
     enable_ip_forward() {
         for f in /etc/net/sysctl.conf /etc/sysctl.conf; do
             if [ -f "$f" ] && grep -q '^[[:space:]]*net.ipv4.ip_forward' "$f"; then
@@ -525,7 +552,7 @@ service integrated-vtysh-config
 !
 interface ens19
  ip ospf network point-to-point
- no ip ospf passive
+ no ospf passive
 !
 router ospf
  ospf router-id ${BR_FW_ENS19%/*}
@@ -569,10 +596,25 @@ CHROOT=""
 DHCPDARGS="vlan$VLAN_HQ_CLI"
 EOF
 
+        # ДОБАВЛЕНО: явная проверка, что интерфейс dhcpd существует и имеет IP
+        local dhcp_if="vlan$VLAN_HQ_CLI"
+        local vlan_ready=0
         for i in {1..15}; do
-            ip -4 addr show "vlan$VLAN_HQ_CLI" 2>/dev/null | grep -q inet && break
+            if ip link show "$dhcp_if" >/dev/null 2>&1 && \
+               ip -4 addr show "$dhcp_if" 2>/dev/null | grep -q inet; then
+                vlan_ready=1
+                break
+            fi
             sleep 1
         done
+        if [ "$vlan_ready" -eq 0 ]; then
+            echo "ERROR: интерфейс $dhcp_if не поднят или без IPv4 — dhcpd не запустится."
+            echo "Подсказка: проверьте, что HQ-RTR_CLI_IF = $HQ_RTR_CLI_IF (должен совпадать"
+            echo "с интерфейсом, подключённым к бриджу, где сидит HQ-CLI)."
+            echo "Текущее состояние:"
+            ip -br a || true
+            return 1
+        fi
 
         if ! dhcpd -t -cf /etc/dhcp/dhcpd.conf; then
             echo "Ошибка конфига dhcpd"
@@ -716,15 +758,27 @@ EOF
         run "hostnamectl set-hostname hq-rtr.au-team.irpo"
         setup_iface_static ens19 "$HQ_RTR_ENS19" "${ISP_ENS20%/*}"
         echo "nameserver $DNS_FWD1" > /etc/net/ifaces/ens19/resolv.conf
+
+        # Транки: SRV/MGMT всегда на HQ_RTR_TRUNK_IF, клиент — на HQ_RTR_CLI_IF
         setup_iface_trunk "$HQ_RTR_TRUNK_IF"
         if [ "$HQ_RTR_CLI_IF" != "$HQ_RTR_TRUNK_IF" ]; then
             setup_iface_trunk "$HQ_RTR_CLI_IF"
         fi
+
+        # VLAN-интерфейсы
         setup_iface_vlan "vlan$VLAN_HQ_SRV" "$HQ_RTR_TRUNK_IF" "$VLAN_HQ_SRV" "$HQ_RTR_VLAN100"
         setup_iface_vlan "vlan$VLAN_HQ_CLI" "$HQ_RTR_CLI_IF" "$VLAN_HQ_CLI" "$HQ_RTR_VLAN200"
-        setup_iface_vlan "vlan$VLAN_MGMT" "$HQ_RTR_TRUNK_IF" "$VLAN_MGMT" "$HQ_RTR_VLAN999"
+        setup_iface_vlan "vlan$VLAN_MGMT"   "$HQ_RTR_TRUNK_IF" "$VLAN_MGMT"   "$HQ_RTR_VLAN999"
+
         setup_iface_gre gre1 "$HQ_IP" "$BR_IP" "$HQ_GRE_ADDR"
+
         restart_network
+
+        # ДОБАВЛЕНО: явная проверка, что все VLAN поднялись
+        verify_vlans "vlan$VLAN_HQ_SRV" "vlan$VLAN_HQ_CLI" "vlan$VLAN_MGMT" || {
+            echo "!!! VLAN не поднялись — dhcpd и OSPF могут работать некорректно !!!"
+        }
+
         setup_nat ens19
         setup_sudo_user net_admin "" wheel
         setup_ssh "$SSH_PORT" net_admin
@@ -770,6 +824,7 @@ EOF
         setup_iface_trunk ens19
         setup_iface_vlan "vlan$VLAN_HQ_SRV" ens19 "$VLAN_HQ_SRV" "$HQ_SRV_ADDR" "${HQ_RTR_VLAN100%/*}" "static"
         restart_network
+        verify_vlans "vlan$VLAN_HQ_SRV" || echo "!!! VLAN на HQ-SRV не поднялся — DNS/веб не будут доступны !!!"
         open_firewall_host
         setup_sudo_user sshuser 2027 wheel
         setup_ssh "$SSH_PORT" sshuser
@@ -815,6 +870,12 @@ EOF
         fi
 
         ip -br a
+        if ! ip -4 addr show "$vif" 2>/dev/null | grep -q inet; then
+            echo "!!! HQ-CLI не получил DHCP-адрес на $vif. Проверьте на HQ-RTR:"
+            echo "    systemctl status dhcpd"
+            echo "    iptables -t nat -L POSTROUTING -n -v | grep MASQUERADE"
+            echo "    и что HQ-RTR's $HQ_RTR_CLI_IF действительно имеет vlan$VLAN_HQ_CLI"
+        fi
         hist "ip -br a"
         setup_timezone
     }

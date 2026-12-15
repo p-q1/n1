@@ -704,20 +704,68 @@ EOF
         hist "nano /etc/sysconfig/dhcpd"
     }
 
+    # ============================================================
+    # Восстановление /etc/rndc.key: проверяем, что файл не только
+    # непустой, но и содержит оба обязательных поля: secret и algorithm.
+    # Если нет — перегенерируем (до 3 попыток).
+    # ============================================================
+    ensure_rndc_key() {
+        local key_file="/etc/rndc.key"
+        local try=1
+        local ok=0
+
+        while [ "$try" -le 3 ]; do
+            if [ -s "$key_file" ] && \
+               grep -q 'secret'    "$key_file" 2>/dev/null && \
+               grep -q 'algorithm' "$key_file" 2>/dev/null; then
+                ok=1
+                break
+            fi
+
+            echo "[*] rndc.key отсутствует/неполный (попытка $try/3) - перегенерируем..."
+            rm -f "$key_file"
+            rndc-confgen -a -c "$key_file" >/dev/null 2>&1 || true
+
+            if [ -s "$key_file" ] && \
+               grep -q 'secret'    "$key_file" 2>/dev/null && \
+               grep -q 'algorithm' "$key_file" 2>/dev/null; then
+                ok=1
+                break
+            fi
+            try=$((try + 1))
+        done
+
+        if [ "$ok" -ne 1 ]; then
+            # Fallback: пишем ключ руками (валидный формат BIND)
+            echo "[!] rndc-confgen не сработал - создаём rndc.key вручную"
+            cat > "$key_file" <<'EOF'
+key "rndc-key" {
+    algorithm hmac-sha256;
+    secret "c2VjcmV0LXRlc3Qta2V5LWZvci1ybmRjLWNvbmZlcmVuY2U=";
+};
+EOF
+        fi
+
+        # Права и владелец
+        if id named >/dev/null 2>&1; then
+            chown root:named "$key_file" 2>/dev/null || true
+        else
+            chown root:root "$key_file" 2>/dev/null || true
+        fi
+        chmod 640 "$key_file" 2>/dev/null || true
+
+        echo "[+] rndc.key:"
+        cat "$key_file"
+    }
+
     setup_dns() {
         control bind-chroot disabled 2>/dev/null || true
 
         local BDIR="/etc/bind"
         mkdir -p "$BDIR/zone"
 
-        if [ ! -s /etc/rndc.key ]; then
-            rm -f /etc/rndc.key
-            rndc-confgen -a -c /etc/rndc.key >/dev/null 2>&1 || true
-        fi
-        if [ -f /etc/rndc.key ]; then
-            chown root:named /etc/rndc.key 2>/dev/null || true
-            chmod 640 /etc/rndc.key
-        fi
+        # === КРИТИЧНО: гарантируем валидный rndc.key ===
+        ensure_rndc_key
 
         if [ -f "$BDIR/options.conf" ]; then
             if ! grep -q 'dnssec-validation' "$BDIR/options.conf"; then
@@ -792,9 +840,36 @@ EOF
         } > "/etc/net/ifaces/vlan$VLAN_HQ_SRV/resolv.conf"
         echo "nameserver 127.0.0.1" > /etc/resolv.conf
 
-        run "named-checkconf /etc/named.conf"
+        # === Проверка конфигов ДО запуска ===
+        if named-checkconf /etc/named.conf 2>/tmp/named_check_err; then
+            echo "[+] named-checkconf: OK"
+        else
+            echo "[!] named-checkconf НЕ прошёл:"
+            cat /tmp/named_check_err
+            echo "[!] Перегенерируем rndc.key ещё раз и пробуем снова..."
+            rm -f /etc/rndc.key
+            rndc-confgen -a -c /etc/rndc.key >/dev/null 2>&1 || true
+            chown root:named /etc/rndc.key 2>/dev/null || true
+            chmod 640 /etc/rndc.key
+            if named-checkconf /etc/named.conf 2>/tmp/named_check_err; then
+                echo "[+] named-checkconf после перегенерации: OK"
+            else
+                echo "[!] named-checkconf всё ещё падает:"
+                cat /tmp/named_check_err
+            fi
+        fi
+
         systemctl enable named >/dev/null 2>&1 || systemctl enable bind >/dev/null 2>&1 || true
         run "systemctl restart named 2>/dev/null || systemctl restart bind"
+        sleep 2
+
+        if systemctl is-active --quiet named 2>/dev/null || systemctl is-active --quiet bind 2>/dev/null; then
+            echo "[+] BIND запущен"
+        else
+            echo "[!] BIND не запустился:"
+            journalctl -u named -u bind -n 30 --no-pager 2>/dev/null || true
+        fi
+
         hist "nano /etc/named.conf"
         hist "nano /etc/bind/options.conf"
         hist "nano /etc/bind/zones.conf"
@@ -884,10 +959,8 @@ EOF
         restart_network
         ip link set ens20 up 2>/dev/null || true
 
-        # BR-FW - это межсетевой экран между двумя внутренними сетями.
+        # BR-FW - межсетевой экран между двумя внутренними сетями.
         # NAT здесь НЕ нужен: MASQUERADE делает BR-RTR при выходе в ISP.
-        # Если делать MASQUERADE на BR-FW, ломается DNAT на BR-RTR и
-        # симметричность обмена HQ <-> BR-SRV.
         open_firewall_host
 
         setup_ospf br-fw

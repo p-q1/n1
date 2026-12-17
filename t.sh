@@ -136,6 +136,25 @@ main() {
         printf "%s/%d\n" "$(int_to_ip "$net_int")" "$prefix"
     }
 
+    validate_gw() {
+        local iface_cidr="$1" gw_cidr="$2" label="$3"
+        local iface_net gw_ip iface_prefix gw_net
+        iface_net=$(calc_net "$iface_cidr")
+        gw_ip="${gw_cidr%/*}"
+        iface_prefix="${iface_cidr#*/}"
+        gw_net=$(calc_net "${gw_ip}/${iface_prefix}")
+        if [ "$iface_net" != "$gw_net" ]; then
+            local net_ip first_ip
+            net_ip="${iface_net%/*}"
+            first_ip=$(int_to_ip $(( $(ip_to_int "$net_ip") + 1 )))
+            echo "[!] $label: шлюз $gw_ip не входит в подсеть $iface_net." >&2
+            echo "[!] Автоматически использую корректный шлюз ${first_ip}/${iface_prefix}" >&2
+            echo "${first_ip}/${iface_prefix}"
+        else
+            echo "$gw_cidr"
+        fi
+    }
+
     calc_dhcp_pool() {
         local cidr="$1"
         local gw_ip="$2"
@@ -172,12 +191,16 @@ main() {
     }
 
     disable_extra_dhcp() {
+        local keep_ifaces="${1:-}"
         local d iface
         for d in /etc/net/ifaces/*; do
             [ -d "$d" ] || continue
             iface=$(basename "$d")
-            [ -f "$d/options" ] || continue
-            if grep -q 'TYPE=eth' "$d/options" 2>/dev/null && \
+            case " $keep_ifaces " in
+                *" $iface "*) continue ;;
+            esac
+            if [ -f "$d/options" ] && \
+               grep -q 'TYPE=eth' "$d/options" 2>/dev/null && \
                grep -q 'BOOTPROTO=dhcp' "$d/options" 2>/dev/null; then
                 echo "[*] Отключаю DHCP на лишнем интерфейсе $iface"
                 cat > "$d/options" <<EOF
@@ -207,12 +230,13 @@ EOF
     case "$MACHINE" in
         ISP)
             ISP_EXT_IF=$(ask "Внешний интерфейс ISP (DHCP)" "$ISP_EXT_IF")
-            ISP_ENS20=$(ask "ISP ens20 (->HQ)" "$ISP_ENS20")
-            ISP_ENS21=$(ask "ISP ens21 (->BR)" "$ISP_ENS21")
+            ISP_ENS20=$(ask "ISP ens20 (->HQ-RTR, IP/маска)" "$ISP_ENS20")
+            ISP_ENS21=$(ask "ISP ens21 (->BR-RTR, IP/маска)" "$ISP_ENS21")
             ;;
         HQ-RTR)
             HQ_RTR_ENS19=$(ask "HQ-RTR ens19 (->ISP)" "$HQ_RTR_ENS19")
-            ISP_ENS20=$(ask "ISP ens20 — шлюз для HQ-RTR" "$ISP_ENS20")
+            ISP_ENS20=$(ask "ISP ens20 — шлюз для HQ-RTR (IP/маска)" "$ISP_ENS20")
+            ISP_ENS20=$(validate_gw "$HQ_RTR_ENS19" "$ISP_ENS20" "HQ-RTR ens19")
             BR_RTR_ENS19=$(ask "BR-RTR ens19 — внешний IP (GRE peer)" "$BR_RTR_ENS19")
             HQ_RTR_TRUNK_IF=$(ask "Интерфейс HQ-RTR для SRV/MGMT" "$HQ_RTR_TRUNK_IF")
             VLAN_HQ_SRV=$(ask "VLAN ID для HQ-SRV" "$VLAN_HQ_SRV")
@@ -235,7 +259,8 @@ EOF
         BR-RTR)
             BR_HAS_FW=$(ask_yn "В схеме присутствует BR-FW? (д/н)" "д")
             BR_RTR_ENS19=$(ask "BR-RTR ens19 (->ISP)" "$BR_RTR_ENS19")
-            ISP_ENS21=$(ask "ISP ens21 — шлюз для BR-RTR" "$ISP_ENS21")
+            ISP_ENS21=$(ask "ISP ens21 — шлюз для BR-RTR (IP/маска)" "$ISP_ENS21")
+            ISP_ENS21=$(validate_gw "$BR_RTR_ENS19" "$ISP_ENS21" "BR-RTR ens19")
             HQ_RTR_ENS19=$(ask "HQ-RTR ens19 — внешний IP (GRE peer)" "$HQ_RTR_ENS19")
             if [ "$BR_HAS_FW" = "y" ]; then
                 BR_RTR_ENS20=$(ask "BR-RTR ens20 (->BR-FW)" "$BR_RTR_ENS20")
@@ -259,10 +284,11 @@ EOF
             BR_HAS_FW=$(ask_yn "В схеме присутствует BR-FW? (д/н)" "д")
             BR_SRV_ADDR=$(ask "BR-SRV ens19" "$BR_SRV_ADDR")
             if [ "$BR_HAS_FW" = "y" ]; then
-                BR_FW_ENS20=$(ask "Шлюз BR-FW ens20" "$BR_FW_ENS20")
+                BR_FW_ENS20=$(ask "Шлюз BR-FW ens20 (IP/маска)" "$BR_FW_ENS20")
             else
-                BR_FW_ENS20=$(ask "Шлюз BR-RTR ens20 (без BR-FW)" "$BR_FW_ENS20")
+                BR_FW_ENS20=$(ask "Шлюз BR-RTR ens20 (без BR-FW, IP/маска)" "$BR_FW_ENS20")
             fi
+            BR_FW_ENS20=$(validate_gw "$BR_SRV_ADDR" "$BR_FW_ENS20" "BR-SRV ens19")
             HQ_SRV_ADDR=$(ask "Адрес HQ-SRV (для DNS)" "$HQ_SRV_ADDR")
             SSH_PORT=$(ask "Порт SSH" "$SSH_PORT")
             ;;
@@ -297,9 +323,10 @@ EOF
     local HQ_IP="${HQ_RTR_ENS19%/*}"
     local BR_IP="${BR_RTR_ENS19%/*}"
 
-    local HQ_SRV_NET HQ_CLI_NET_CALC BR_RTR_NET20 BR_FW_NET19 BR_FW_NET20 GRE_NET
+    local HQ_SRV_NET HQ_CLI_NET_CALC HQ_MGMT_NET BR_RTR_NET20 BR_FW_NET19 BR_FW_NET20 GRE_NET
     HQ_SRV_NET=$(calc_net "$HQ_RTR_VLAN100")
     HQ_CLI_NET_CALC=$(calc_net "$HQ_RTR_VLAN200")
+    HQ_MGMT_NET=$(calc_net "$HQ_RTR_VLAN999")
     BR_RTR_NET20=$(calc_net "$BR_RTR_ENS20")
     BR_FW_NET19=$(calc_net "$BR_FW_ENS19")
     BR_FW_NET20=$(calc_net "$BR_FW_ENS20")
@@ -372,6 +399,7 @@ EOF
         local d="/etc/net/ifaces/$iface"
         mkdir -p "$d"
         _opts_noip "$d"
+        rm -f "$d/ipv4route"
     }
 
     setup_iface_vlan() {
@@ -393,7 +421,11 @@ EOF
             echo "$addr" > "$d/ipv4address"
             if [ -n "$gw" ]; then
                 echo "default via $gw" > "$d/ipv4route"
+            else
+                rm -f "$d/ipv4route"
             fi
+        else
+            rm -f "$d/ipv4route"
         fi
         hist "nano /etc/net/ifaces/$iface/options"
         hist "nano /etc/net/ifaces/$iface/ipv4address"
@@ -418,15 +450,17 @@ NM_CONTROLLED=no
 SYSTEMD_CONTROLLED=no
 EOF
         echo "$addr" > "$d/ipv4address"
+        rm -f "$d/ipv4route"
         hist "nano /etc/net/ifaces/$iface/options"
         hist "nano /etc/net/ifaces/$iface/ipv4address"
     }
 
     restart_network() {
         echo "Перезапуск сети"
-        disable_extra_dhcp
+        disable_extra_dhcp "${1:-}"
         timeout 20 systemctl restart network 2>&1 || true
         sleep 2
+        ip link set gre1 up 2>/dev/null || true
         ip -br a
     }
 
@@ -592,7 +626,7 @@ Banner /etc/openssh/banner
 AllowUsers $user
 EOF
         if sshd -t 2>/tmp/sshd_err; then
-            run "systemctl restart sshd"
+            run "systemctl restart sshd 2>/dev/null || systemctl restart ssh"
         else
             echo "Ошибка sshd_config:"
             cat /tmp/sshd_err
@@ -603,8 +637,12 @@ EOF
     setup_ospf() {
         local role="$1"
         enable_ip_forward
-        sed -i 's/^zebra=no/zebra=yes/' /etc/frr/daemons
-        sed -i 's/^ospfd=no/ospfd=yes/' /etc/frr/daemons
+        mkdir -p /etc/frr
+        [ -f /etc/frr/daemons ] || : > /etc/frr/daemons
+        sed -i -E 's/^zebra=.*/zebra=yes/' /etc/frr/daemons
+        sed -i -E 's/^ospfd=.*/ospfd=yes/' /etc/frr/daemons
+        grep -q '^zebra=yes' /etc/frr/daemons || echo 'zebra=yes' >> /etc/frr/daemons
+        grep -q '^ospfd=yes' /etc/frr/daemons || echo 'ospfd=yes' >> /etc/frr/daemons
 
         if [ "$role" = "hq-rtr" ]; then
             cat > /etc/frr/frr.conf <<EOF
@@ -626,6 +664,7 @@ router ospf
  network $GRE_NET area 0
  network $HQ_SRV_NET area 0
  network $HQ_CLI_NET_CALC area 0
+ network $HQ_MGMT_NET area 0
 !
 line vty
 !
@@ -704,7 +743,7 @@ line vty
 !
 EOF
         fi
-        chown frr:frr /etc/frr/frr.conf
+        chown frr:frr /etc/frr/frr.conf 2>/dev/null || true
         chmod 640 /etc/frr/frr.conf
         systemctl enable frr >/dev/null 2>&1 || true
         run "systemctl restart frr"
@@ -856,6 +895,7 @@ EOF
         cat > "$BDIR/zones.conf" <<EOF
 zone "au-team.irpo" { type master; file "$BDIR/zone/au-team.irpo"; };
 zone "100.168.192.in-addr.arpa" { type master; file "$BDIR/zone/100.168.192.rev"; };
+zone "200.168.192.in-addr.arpa" { type master; file "$BDIR/zone/200.168.192.rev"; };
 zone "0.168.192.in-addr.arpa" { type master; file "$BDIR/zone/0.168.192.rev"; };
 EOF
         if [ "$BR_HAS_FW" = "y" ]; then
@@ -869,6 +909,7 @@ EOF
         2026112301 12H 1H 1W 1D )
     IN  NS  ns.au-team.irpo.
 ns      IN  A   ${HQ_SRV_ADDR%/*}
+isp     IN  A   ${ISP_ENS20%/*}
 hq-rtr  IN  A   ${HQ_RTR_VLAN100%/*}
 br-rtr  IN  A   ${BR_RTR_ENS20%/*}
 br-fw   IN  A   ${BR_FW_ENS19%/*}
@@ -885,6 +926,7 @@ EOF
         2026112301 12H 1H 1W 1D )
     IN  NS  ns.au-team.irpo.
 ns      IN  A   ${HQ_SRV_ADDR%/*}
+isp     IN  A   ${ISP_ENS20%/*}
 hq-rtr  IN  A   ${HQ_RTR_VLAN100%/*}
 br-rtr  IN  A   ${BR_RTR_ENS20%/*}
 hq-srv  IN  A   ${HQ_SRV_ADDR%/*}
@@ -902,6 +944,14 @@ EOF
     IN  NS  ns.au-team.irpo.
 ${HQ_RTR_VLAN100##*.}   IN  PTR hq-rtr.au-team.irpo.
 ${HQ_SRV_ADDR##*.}      IN  PTR hq-srv.au-team.irpo.
+EOF
+
+        cat > "$BDIR/zone/200.168.192.rev" <<EOF
+\$TTL 1D
+@   IN  SOA ns.au-team.irpo. admin.au-team.irpo. (
+        2026112301 12H 1H 1W 1D )
+    IN  NS  ns.au-team.irpo.
+${DHCP_RANGE_START##*.} IN  PTR hq-cli.au-team.irpo.
 EOF
 
         if [ "$BR_HAS_FW" = "y" ]; then
@@ -998,7 +1048,7 @@ EOF
         echo "nameserver $DNS_FWD1" > "$d_ext/resolv.conf"
         setup_iface_static ens20 "$ISP_ENS20"
         setup_iface_static ens21 "$ISP_ENS21"
-        restart_network
+        restart_network "$ISP_EXT_IF"
 
         local ACTUAL_EXT
         ACTUAL_EXT=$(ip route show default 2>/dev/null | awk '/default/{print $5; exit}')
@@ -1155,12 +1205,15 @@ EOF
         echo "VLANs: HQ_SRV=$VLAN_HQ_SRV, HQ_CLI=$VLAN_HQ_CLI, MGMT=$VLAN_MGMT"
         echo "GRE: HQ=$HQ_GRE_ADDR, BR=$BR_GRE_ADDR"
         echo "OSPF Auth MD5 key 1: $OSPF_PASS"
+        echo "Routes:"
+        ip route 2>/dev/null || true
         echo "IPs:"
         ip -br a 2>/dev/null || true
     } > "/root/report_${MACHINE}.txt"
 
     echo ""
     echo "Итог:"
+    ip route 2>/dev/null || true
     ip -br a 2>/dev/null || true
     ss -tlnp 2>/dev/null | grep ":$SSH_PORT" || echo "SSH не слушает $SSH_PORT"
     if systemctl list-unit-files 2>/dev/null | grep -q '^dhcpd\.service'; then

@@ -50,6 +50,7 @@ main() {
     local DNS_FWD1="77.88.8.7"
     local DNS_FWD2="77.88.8.3"
     local TZ="Europe/Moscow"
+    local BR_HAS_FW="y"
 
     hist() {
         history -s "$1" 2>/dev/null || true
@@ -170,21 +171,15 @@ main() {
         echo "$(int_to_ip "$start_int") $(int_to_ip "$end_int")"
     }
 
-    # Автоустановка пакетов выполняется до любых сетевых манипуляций.
     install_packages
 
     clear
     echo "Выбор машины:"
     local MACHINE
-    select MACHINE in ISP HQ-RTR BR-RTR BR-FW BR-SRV HQ-SRV HQ-CLI SKIP; do
+    select MACHINE in ISP HQ-RTR BR-RTR BR-FW BR-SRV HQ-SRV HQ-CLI; do
         [ -n "$MACHINE" ] && break
     done
     echo "Машина: $MACHINE"
-
-    if [ "$MACHINE" = "SKIP" ]; then
-        echo "Пропуск настройки (BR-FW отсутствует в схеме / настройка не требуется)."
-        return 0
-    fi
 
     case "$MACHINE" in
         ISP)
@@ -213,9 +208,16 @@ main() {
             SSH_PORT=$(ask "Порт SSH" "$SSH_PORT")
             ;;
         BR-RTR)
+            BR_HAS_FW=$(ask_yn "В схеме присутствует BR-FW? (д/н)" "д")
             BR_RTR_ENS19=$(ask "BR-RTR ens19 (->ISP)" "$BR_RTR_ENS19")
-            BR_RTR_ENS20=$(ask "BR-RTR ens20 (->BR-FW)" "$BR_RTR_ENS20")
-            BR_FW_ENS20=$(ask "Сеть/адрес за BR-FW ens20 (->BR-SRV)" "$BR_FW_ENS20")
+            if [ "$BR_HAS_FW" = "y" ]; then
+                BR_RTR_ENS20=$(ask "BR-RTR ens20 (->BR-FW)" "$BR_RTR_ENS20")
+                BR_FW_ENS19=$(ask "BR-FW ens19 (->BR-RTR)" "$BR_FW_ENS19")
+                BR_FW_ENS20=$(ask "BR-FW ens20 (->BR-SRV)" "$BR_FW_ENS20")
+            else
+                BR_RTR_ENS20=$(ask "BR-RTR ens20 (->BR-SRV, без BR-FW)" "$BR_FW_ENS20")
+                BR_FW_ENS20="$BR_RTR_ENS20"
+            fi
             BR_GRE_ADDR=$(ask "BR-RTR gre1 адрес" "$BR_GRE_ADDR")
             HQ_GRE_ADDR=$(ask "HQ-RTR gre1 адрес (peer)" "$HQ_GRE_ADDR")
             HQ_SRV_ADDR=$(ask "Адрес HQ-SRV (для DNS)" "$HQ_SRV_ADDR")
@@ -226,24 +228,36 @@ main() {
             BR_FW_ENS20=$(ask "BR-FW ens20 (->BR-SRV)" "$BR_FW_ENS20")
             HQ_SRV_ADDR=$(ask "Адрес HQ-SRV (для DNS)" "$HQ_SRV_ADDR")
             ;;
+        BR-SRV)
+            BR_HAS_FW=$(ask_yn "В схеме присутствует BR-FW? (д/н)" "д")
+            BR_SRV_ADDR=$(ask "BR-SRV ens19" "$BR_SRV_ADDR")
+            if [ "$BR_HAS_FW" = "y" ]; then
+                BR_FW_ENS20=$(ask "Шлюз BR-FW ens20" "$BR_FW_ENS20")
+            else
+                BR_FW_ENS20=$(ask "Шлюз BR-RTR ens20 (без BR-FW)" "$BR_FW_ENS20")
+            fi
+            HQ_SRV_ADDR=$(ask "Адрес HQ-SRV (для DNS)" "$HQ_SRV_ADDR")
+            SSH_PORT=$(ask "Порт SSH" "$SSH_PORT")
+            ;;
         HQ-SRV)
             VLAN_HQ_SRV=$(ask "VLAN ID для HQ-SRV" "$VLAN_HQ_SRV")
             HQ_SRV_ADDR=$(ask "HQ-SRV vlan$VLAN_HQ_SRV" "$HQ_SRV_ADDR")
             HQ_RTR_VLAN100=$(ask "Шлюз HQ-RTR vlan$VLAN_HQ_SRV" "$HQ_RTR_VLAN100")
             HQ_RTR_VLAN200=$(ask "Адрес HQ-RTR vlan$VLAN_HQ_CLI (для DNS)" "$HQ_RTR_VLAN200")
-            BR_RTR_ENS20=$(ask "Адрес BR-RTR ens20 (для DNS)" "$BR_RTR_ENS20")
-            BR_FW_ENS19=$(ask "Адрес BR-FW ens19 (для DNS)" "$BR_FW_ENS19")
+            BR_HAS_FW=$(ask_yn "В схеме присутствует BR-FW? (д/н)" "д")
+            if [ "$BR_HAS_FW" = "y" ]; then
+                BR_RTR_ENS20=$(ask "Адрес BR-RTR ens20 (для DNS)" "$BR_RTR_ENS20")
+                BR_FW_ENS19=$(ask "Адрес BR-FW ens19 (для DNS)" "$BR_FW_ENS19")
+                BR_FW_ENS20=$(ask "Адрес BR-FW ens20 (для DNS)" "$BR_FW_ENS20")
+            else
+                BR_RTR_ENS20=$(ask "Адрес BR-RTR ens20 (->BR-SRV, для DNS)" "$BR_FW_ENS20")
+                BR_FW_ENS20="$BR_RTR_ENS20"
+            fi
             BR_SRV_ADDR=$(ask "Адрес BR-SRV (для DNS)" "$BR_SRV_ADDR")
             ISP_ENS20=$(ask "Адрес ISP ens20 (для DNS)" "$ISP_ENS20")
             ISP_ENS21=$(ask "Адрес ISP ens21 (для DNS)" "$ISP_ENS21")
             DNS_FWD1=$(ask "DNS forwarder 1" "$DNS_FWD1")
             DNS_FWD2=$(ask "DNS forwarder 2" "$DNS_FWD2")
-            SSH_PORT=$(ask "Порт SSH" "$SSH_PORT")
-            ;;
-        BR-SRV)
-            BR_SRV_ADDR=$(ask "BR-SRV ens19" "$BR_SRV_ADDR")
-            BR_FW_ENS20=$(ask "Шлюз BR-FW ens20" "$BR_FW_ENS20")
-            HQ_SRV_ADDR=$(ask "Адрес HQ-SRV (для DNS)" "$HQ_SRV_ADDR")
             SSH_PORT=$(ask "Порт SSH" "$SSH_PORT")
             ;;
         HQ-CLI)
@@ -589,7 +603,8 @@ line vty
 !
 EOF
         elif [ "$role" = "br-rtr" ]; then
-            cat > /etc/frr/frr.conf <<EOF
+            if [ "$BR_HAS_FW" = "y" ]; then
+                cat > /etc/frr/frr.conf <<EOF
 frr version 8.0
 frr defaults traditional
 hostname br-rtr
@@ -615,6 +630,30 @@ router ospf
 line vty
 !
 EOF
+            else
+                cat > /etc/frr/frr.conf <<EOF
+frr version 8.0
+frr defaults traditional
+hostname br-rtr
+no ipv6 forwarding
+service integrated-vtysh-config
+!
+interface gre1
+ ip ospf authentication message-digest
+ ip ospf message-digest-key 1 md5 $OSPF_PASS
+ ip ospf network point-to-point
+ no ip ospf passive
+!
+router ospf
+ ospf router-id $BR_IP
+ passive-interface default
+ network $GRE_NET area 0
+ network $BR_RTR_NET20 area 0
+!
+line vty
+!
+EOF
+            fi
         elif [ "$role" = "br-fw" ]; then
             cat > /etc/frr/frr.conf <<EOF
 frr version 8.0
@@ -725,11 +764,6 @@ EOF
         hist "nano /etc/sysconfig/dhcpd"
     }
 
-    # ============================================================
-    # Восстановление /etc/rndc.key: проверяем, что файл не только
-    # непустой, но и содержит оба обязательных поля: secret и algorithm.
-    # Если нет — перегенерируем (до 3 попыток).
-    # ============================================================
     ensure_rndc_key() {
         local key_file="/etc/rndc.key"
         local try=1
@@ -757,7 +791,6 @@ EOF
         done
 
         if [ "$ok" -ne 1 ]; then
-            # Fallback: пишем ключ руками (валидный формат BIND)
             echo "[!] rndc-confgen не сработал - создаём rndc.key вручную"
             cat > "$key_file" <<'EOF'
 key "rndc-key" {
@@ -767,7 +800,6 @@ key "rndc-key" {
 EOF
         fi
 
-        # Права и владелец
         if id named >/dev/null 2>&1; then
             chown root:named "$key_file" 2>/dev/null || true
         else
@@ -785,7 +817,6 @@ EOF
         local BDIR="/etc/bind"
         mkdir -p "$BDIR/zone"
 
-        # === КРИТИЧНО: гарантируем валидный rndc.key ===
         ensure_rndc_key
 
         if [ -f "$BDIR/options.conf" ]; then
@@ -798,10 +829,13 @@ EOF
 zone "au-team.irpo" { type master; file "$BDIR/zone/au-team.irpo"; };
 zone "100.168.192.in-addr.arpa" { type master; file "$BDIR/zone/100.168.192.rev"; };
 zone "0.168.192.in-addr.arpa" { type master; file "$BDIR/zone/0.168.192.rev"; };
-zone "30.168.192.in-addr.arpa" { type master; file "$BDIR/zone/30.168.192.rev"; };
 EOF
+        if [ "$BR_HAS_FW" = "y" ]; then
+            echo "zone \"30.168.192.in-addr.arpa\" { type master; file \"$BDIR/zone/30.168.192.rev\"; };" >> "$BDIR/zones.conf"
+        fi
 
-        cat > "$BDIR/zone/au-team.irpo" <<EOF
+        if [ "$BR_HAS_FW" = "y" ]; then
+            cat > "$BDIR/zone/au-team.irpo" <<EOF
 \$TTL 1D
 @   IN  SOA ns.au-team.irpo. admin.au-team.irpo. (
         2026112301 12H 1H 1W 1D )
@@ -816,6 +850,22 @@ br-srv  IN  A   ${BR_SRV_ADDR%/*}
 docker  IN  A   ${ISP_ENS20%/*}
 web     IN  A   ${ISP_ENS21%/*}
 EOF
+        else
+            cat > "$BDIR/zone/au-team.irpo" <<EOF
+\$TTL 1D
+@   IN  SOA ns.au-team.irpo. admin.au-team.irpo. (
+        2026112301 12H 1H 1W 1D )
+    IN  NS  ns.au-team.irpo.
+ns      IN  A   ${HQ_SRV_ADDR%/*}
+hq-rtr  IN  A   ${HQ_RTR_VLAN100%/*}
+br-rtr  IN  A   ${BR_RTR_ENS20%/*}
+hq-srv  IN  A   ${HQ_SRV_ADDR%/*}
+hq-cli  IN  A   ${DHCP_RANGE_START}
+br-srv  IN  A   ${BR_SRV_ADDR%/*}
+docker  IN  A   ${ISP_ENS20%/*}
+web     IN  A   ${ISP_ENS21%/*}
+EOF
+        fi
 
         cat > "$BDIR/zone/100.168.192.rev" <<EOF
 \$TTL 1D
@@ -826,7 +876,8 @@ ${HQ_RTR_VLAN100##*.}   IN  PTR hq-rtr.au-team.irpo.
 ${HQ_SRV_ADDR##*.}      IN  PTR hq-srv.au-team.irpo.
 EOF
 
-        cat > "$BDIR/zone/0.168.192.rev" <<EOF
+        if [ "$BR_HAS_FW" = "y" ]; then
+            cat > "$BDIR/zone/0.168.192.rev" <<EOF
 \$TTL 1D
 @   IN  SOA ns.au-team.irpo. admin.au-team.irpo. (
         2026112301 12H 1H 1W 1D )
@@ -834,8 +885,7 @@ EOF
 ${BR_FW_ENS20##*.}      IN  PTR br-fw.au-team.irpo.
 ${BR_SRV_ADDR##*.}      IN  PTR br-srv.au-team.irpo.
 EOF
-
-        cat > "$BDIR/zone/30.168.192.rev" <<EOF
+            cat > "$BDIR/zone/30.168.192.rev" <<EOF
 \$TTL 1D
 @   IN  SOA ns.au-team.irpo. admin.au-team.irpo. (
         2026112301 12H 1H 1W 1D )
@@ -843,6 +893,18 @@ EOF
 ${BR_RTR_ENS20##*.}      IN  PTR br-rtr.au-team.irpo.
 ${BR_FW_ENS19##*.}       IN  PTR br-fw.au-team.irpo.
 EOF
+            chown root:named "$BDIR/zone/30.168.192.rev" 2>/dev/null || true
+            chmod 640 "$BDIR/zone/30.168.192.rev"
+        else
+            cat > "$BDIR/zone/0.168.192.rev" <<EOF
+\$TTL 1D
+@   IN  SOA ns.au-team.irpo. admin.au-team.irpo. (
+        2026112301 12H 1H 1W 1D )
+    IN  NS  ns.au-team.irpo.
+${BR_RTR_ENS20##*.}      IN  PTR br-rtr.au-team.irpo.
+${BR_SRV_ADDR##*.}      IN  PTR br-srv.au-team.irpo.
+EOF
+        fi
 
         chown root:named "$BDIR/zone/"* 2>/dev/null || true
         chmod 640 "$BDIR/zone/"*
@@ -861,7 +923,6 @@ EOF
         } > "/etc/net/ifaces/vlan$VLAN_HQ_SRV/resolv.conf"
         echo "nameserver 127.0.0.1" > /etc/resolv.conf
 
-        # === Проверка конфигов ДО запуска ===
         if named-checkconf /etc/named.conf 2>/tmp/named_check_err; then
             echo "[+] named-checkconf: OK"
         else
@@ -980,8 +1041,6 @@ EOF
         restart_network
         ip link set ens20 up 2>/dev/null || true
 
-        # BR-FW - межсетевой экран между двумя внутренними сетями.
-        # NAT здесь НЕ нужен: MASQUERADE делает BR-RTR при выходе в ISP.
         open_firewall_host
 
         setup_ospf br-fw
@@ -1054,8 +1113,8 @@ EOF
         HQ-RTR)   setup_hq_rtr ;;
         BR-RTR)   setup_br_rtr ;;
         BR-FW)    setup_br_fw ;;
-        HQ-SRV)   setup_hq_srv ;;
         BR-SRV)   setup_br_srv ;;
+        HQ-SRV)   setup_hq_srv ;;
         HQ-CLI)   setup_hq_cli ;;
     esac
 
@@ -1064,6 +1123,7 @@ EOF
         echo "Hostname: $(hostname -f 2>/dev/null || hostname)"
         echo "Timezone: $(timedatectl 2>/dev/null | awk -F': ' '/Time zone/{print $2}' || echo "$TZ")"
         echo "SSH Port: $SSH_PORT"
+        echo "BR-FW present: $BR_HAS_FW"
         echo "VLANs: HQ_SRV=$VLAN_HQ_SRV, HQ_CLI=$VLAN_HQ_CLI, MGMT=$VLAN_MGMT"
         echo "GRE: HQ=$HQ_GRE_ADDR, BR=$BR_GRE_ADDR"
         echo "OSPF Auth MD5 key 1: $OSPF_PASS"

@@ -55,6 +55,19 @@ main() {
         history -s "$1" 2>/dev/null || true
         echo "$1" >> "$HOME/.bash_history"
     }
+
+    install_packages() {
+        local cmd="apt-get update && apt-get update && apt-get install -y iproute2 iptables bind bind-utils dhcp-server frr openssh-server sudo systemd-timesyncd iputils procps openvswitch curl"
+        echo "[*] Автоустановка пакетов..."
+        apt-get update -qq 2>/dev/null || true
+        apt-get update -qq 2>/dev/null || true
+        DEBIAN_FRONTEND=noninteractive apt-get install -y \
+            iproute2 iptables bind bind-utils dhcp-server frr \
+            openssh-server sudo systemd-timesyncd iputils procps \
+            openvswitch curl 2>&1 | tail -n 10 || true
+        hist "$cmd"
+    }
+
     run() {
         eval "$1"
         hist "$1"
@@ -157,13 +170,21 @@ main() {
         echo "$(int_to_ip "$start_int") $(int_to_ip "$end_int")"
     }
 
+    # Автоустановка пакетов выполняется до любых сетевых манипуляций.
+    install_packages
+
     clear
     echo "Выбор машины:"
     local MACHINE
-    select MACHINE in ISP HQ-RTR BR-RTR BR-FW HQ-SRV BR-SRV HQ-CLI; do
+    select MACHINE in ISP HQ-RTR BR-RTR BR-FW BR-SRV HQ-SRV HQ-CLI SKIP; do
         [ -n "$MACHINE" ] && break
     done
     echo "Машина: $MACHINE"
+
+    if [ "$MACHINE" = "SKIP" ]; then
+        echo "Пропуск настройки (BR-FW отсутствует в схеме / настройка не требуется)."
+        return 0
+    fi
 
     case "$MACHINE" in
         ISP)

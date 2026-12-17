@@ -171,6 +171,29 @@ main() {
         echo "$(int_to_ip "$start_int") $(int_to_ip "$end_int")"
     }
 
+    disable_extra_dhcp() {
+        local d iface
+        for d in /etc/net/ifaces/*; do
+            [ -d "$d" ] || continue
+            iface=$(basename "$d")
+            [ -f "$d/options" ] || continue
+            if grep -q 'TYPE=eth' "$d/options" 2>/dev/null && \
+               grep -q 'BOOTPROTO=dhcp' "$d/options" 2>/dev/null; then
+                echo "[*] Отключаю DHCP на лишнем интерфейсе $iface"
+                cat > "$d/options" <<EOF
+TYPE=eth
+BOOTPROTO=static
+CONFIG_IPV4=no
+ONBOOT=no
+DISABLED=yes
+NM_CONTROLLED=no
+SYSTEMD_CONTROLLED=no
+EOF
+                pkill -f "dhcpcd.*${iface}" 2>/dev/null || true
+            fi
+        done
+    }
+
     install_packages
 
     clear
@@ -189,6 +212,8 @@ main() {
             ;;
         HQ-RTR)
             HQ_RTR_ENS19=$(ask "HQ-RTR ens19 (->ISP)" "$HQ_RTR_ENS19")
+            ISP_ENS20=$(ask "ISP ens20 — шлюз для HQ-RTR" "$ISP_ENS20")
+            BR_RTR_ENS19=$(ask "BR-RTR ens19 — внешний IP (GRE peer)" "$BR_RTR_ENS19")
             HQ_RTR_TRUNK_IF=$(ask "Интерфейс HQ-RTR для SRV/MGMT" "$HQ_RTR_TRUNK_IF")
             VLAN_HQ_SRV=$(ask "VLAN ID для HQ-SRV" "$VLAN_HQ_SRV")
             VLAN_HQ_CLI=$(ask "VLAN ID для HQ-CLI" "$VLAN_HQ_CLI")
@@ -210,6 +235,8 @@ main() {
         BR-RTR)
             BR_HAS_FW=$(ask_yn "В схеме присутствует BR-FW? (д/н)" "д")
             BR_RTR_ENS19=$(ask "BR-RTR ens19 (->ISP)" "$BR_RTR_ENS19")
+            ISP_ENS21=$(ask "ISP ens21 — шлюз для BR-RTR" "$ISP_ENS21")
+            HQ_RTR_ENS19=$(ask "HQ-RTR ens19 — внешний IP (GRE peer)" "$HQ_RTR_ENS19")
             if [ "$BR_HAS_FW" = "y" ]; then
                 BR_RTR_ENS20=$(ask "BR-RTR ens20 (->BR-FW)" "$BR_RTR_ENS20")
                 BR_FW_ENS19=$(ask "BR-FW ens19 (->BR-RTR)" "$BR_FW_ENS19")
@@ -397,7 +424,8 @@ EOF
 
     restart_network() {
         echo "Перезапуск сети"
-        timeout 15 systemctl restart network 2>&1 || true
+        disable_extra_dhcp
+        timeout 20 systemctl restart network 2>&1 || true
         sleep 2
         ip -br a
     }

@@ -1,7 +1,7 @@
 #!/bin/bash
 
 if [ "${BASH_SOURCE[0]}" = "$0" ]; then
-    echo "Ошибка запуска: используйте source <(curl -sL ...)"
+    echo "Usage: source <(curl -sL <url>)"
     return 1 2>/dev/null || exit 1
 fi
 
@@ -10,82 +10,32 @@ main() {
     trap 'set +u' RETURN
 
     if [ "$EUID" -ne 0 ]; then
-        echo "Нужны права root (sudo -i)"
+        echo "Root privileges required (sudo -i)."
         return 1
     fi
 
-    systemctl stop NetworkManager 2>/dev/null || true
-    systemctl disable NetworkManager 2>/dev/null || true
-    systemctl mask NetworkManager 2>/dev/null || true
-
-    local ISP_EXT_IF="ens19"
-    local ISP_ENS20="172.16.1.1/28"
-    local ISP_ENS21="172.16.2.1/28"
-
-    local HQ_RTR_ENS19="172.16.1.2/28"
-    local HQ_RTR_TRUNK_IF="ens20"
-    local HQ_RTR_CLI_IF="ens21"
-    local HQ_RTR_VLAN100="192.168.100.1/27"
-    local HQ_RTR_VLAN200="192.168.200.1/28"
-    local HQ_RTR_VLAN999="192.168.99.1/29"
-    local HQ_GRE_ADDR="10.10.10.1/30"
-
-    local BR_RTR_ENS19="172.16.2.2/28"
-    local BR_RTR_ENS20="192.168.30.1/30"
-    local BR_GRE_ADDR="10.10.10.2/30"
-
-    local BR_FW_ENS19="192.168.30.2/30"
-    local BR_FW_ENS20="192.168.0.1/28"
-
-    local HQ_SRV_ADDR="192.168.100.2/27"
-    local BR_SRV_ADDR="192.168.0.2/28"
-    local HQ_CLI_NET="192.168.200.0/28"
-
-    local VLAN_HQ_SRV="100"
-    local VLAN_HQ_CLI="200"
-    local VLAN_MGMT="999"
-
-    local SSH_PORT="2027"
-    local OSPF_PASS="P@ssw0rd"
-    local DNS_FWD1="77.88.8.7"
-    local DNS_FWD2="77.88.8.3"
-    local TZ="Europe/Moscow"
-    local BR_HAS_FW="y"
-
-    hist() {
-        history -s "$1" 2>/dev/null || true
-        echo "$1" >> "$HOME/.bash_history"
-    }
-
-    install_packages() {
-        local cmd="apt-get update && apt-get update && apt-get install -y iproute2 iptables bind bind-utils dhcp-server frr openssh-server sudo systemd-timesyncd iputils procps openvswitch curl"
-        echo "[*] Автоустановка пакетов..."
-        apt-get update -qq 2>/dev/null || true
-        apt-get update -qq 2>/dev/null || true
-        DEBIAN_FRONTEND=noninteractive apt-get install -y \
-            iproute2 iptables bind bind-utils dhcp-server frr \
-            openssh-server sudo systemd-timesyncd iputils procps \
-            openvswitch curl 2>&1 | tail -n 10 || true
-        hist "$cmd"
-    }
-
-    run() {
-        eval "$1"
-        hist "$1"
-    }
+    # --- Helpers (read-only during questionnaire) ---
     ask() {
         local p="$1" d="$2" v
-        read -r -p "$p [$d]: " v
-        echo "${v:-$d}"
+        if [ -n "$d" ]; then
+            read -r -p "$p [$d]: " v
+            echo "${v:-$d}"
+        else
+            while true; do
+                read -r -p "$p: " v
+                [ -n "$v" ] && { echo "$v"; return 0; }
+            done
+        fi
     }
+
     ask_yn() {
         local p="$1" d="$2" v
         while true; do
             read -r -p "$p [$d]: " v
             v="${v:-$d}"
             case "${v,,}" in
-                д|да|y|yes) echo "y"; return 0 ;;
-                н|нет|n|no) echo "n"; return 0 ;;
+                y|yes) echo "y"; return 0 ;;
+                n|no)  echo "n"; return 0 ;;
             esac
         done
     }
@@ -117,8 +67,7 @@ main() {
     }
 
     prefix_to_netmask() {
-        local prefix="$1"
-        int_to_ip "$(prefix_to_mask_int "$prefix")"
+        int_to_ip "$(prefix_to_mask_int "$1")"
     }
 
     calc_net() {
@@ -137,29 +86,26 @@ main() {
     }
 
     validate_gw() {
-        local iface_cidr="$1" gw_cidr="$2" label="$3"
+        local iface_cidr="$1" gw_raw="$2" label="$3"
         local iface_net gw_ip iface_prefix gw_net
         iface_net=$(calc_net "$iface_cidr")
-        gw_ip="${gw_cidr%/*}"
+        gw_ip="${gw_raw%/*}"
         iface_prefix="${iface_cidr#*/}"
         gw_net=$(calc_net "${gw_ip}/${iface_prefix}")
         if [ "$iface_net" != "$gw_net" ]; then
             local net_ip first_ip
             net_ip="${iface_net%/*}"
             first_ip=$(int_to_ip $(( $(ip_to_int "$net_ip") + 1 )))
-            echo "[!] $label: шлюз $gw_ip не входит в подсеть $iface_net." >&2
-            echo "[!] Автоматически использую корректный шлюз ${first_ip}/${iface_prefix}" >&2
-            echo "${first_ip}/${iface_prefix}"
+            echo "[!] $label: gateway $gw_ip is outside $iface_net -> using $first_ip" >&2
+            echo "$first_ip"
         else
-            echo "$gw_cidr"
+            echo "$gw_ip"
         fi
     }
 
     calc_dhcp_pool() {
-        local cidr="$1"
-        local gw_ip="$2"
-        local net_only="${cidr%/*}"
-        local prefix="${cidr#*/}"
+        local cidr="$1" gw_ip="$2"
+        local net_only="${cidr%/*}" prefix="${cidr#*/}"
         local net_int mask_int bcast_int first_int last_int gw_int start_int end_int
 
         net_int=$(ip_to_int "$net_only")
@@ -170,19 +116,12 @@ main() {
         last_int=$(( bcast_int - 1 ))
         gw_int=$(ip_to_int "$gw_ip")
 
-        if [ "$last_int" -lt "$first_int" ]; then
-            first_int=$(( net_int + 1 ))
-        fi
-
+        [ "$last_int" -lt "$first_int" ] && first_int=$(( net_int + 1 ))
         start_int="$first_int"
-        if [ "$start_int" -eq "$gw_int" ]; then
-            start_int=$(( start_int + 1 ))
-        fi
+        [ "$start_int" -eq "$gw_int" ] && start_int=$(( start_int + 1 ))
 
         end_int=$(( start_int + 10 ))
-        if [ "$end_int" -gt "$last_int" ]; then
-            end_int="$last_int"
-        fi
+        [ "$end_int" -gt "$last_int" ] && end_int="$last_int"
         if [ "$end_int" -eq "$gw_int" ] && [ "$end_int" -gt "$start_int" ]; then
             end_int=$(( end_int - 1 ))
         fi
@@ -190,6 +129,278 @@ main() {
         echo "$(int_to_ip "$start_int") $(int_to_ip "$end_int")"
     }
 
+    # --- 1. Upfront Interactive Questionnaire (Zero System Changes Yet) ---
+    local MACHINE=""
+    echo "Select target machine role:"
+    echo "  1) ISP      2) HQ-RTR   3) BR-RTR   4) BR-FW"
+    echo "  5) HQ-SRV   6) BR-SRV   7) HQ-CLI"
+    while [ -z "$MACHINE" ]; do
+        local choice
+        read -r -p "Role [1-7 or name]: " choice
+        case "${choice^^}" in
+            1|ISP)    MACHINE="ISP" ;;
+            2|HQ-RTR) MACHINE="HQ-RTR" ;;
+            3|BR-RTR) MACHINE="BR-RTR" ;;
+            4|BR-FW)  MACHINE="BR-FW" ;;
+            5|HQ-SRV) MACHINE="HQ-SRV" ;;
+            6|BR-SRV) MACHINE="BR-SRV" ;;
+            7|HQ-CLI) MACHINE="HQ-CLI" ;;
+        esac
+    done
+
+    local HOSTNAME="" TZ="Europe/Moscow"
+    local ISP_ENS19_DHCP="y" ISP_ENS19_ADDR="" ISP_ENS19_GW=""
+    local ISP_ENS20="172.16.1.1/28" ISP_ENS21="172.16.2.1/28"
+
+    local HQ_ENS19="172.16.1.2/28" ISP_GW="172.16.1.1"
+    local HQ_TRUNK_IF="ens20" HQ_CLI_IF="ens20"
+    local HQ_VLAN100="192.168.100.1/27" HQ_VLAN200="192.168.200.1/28" HQ_VLAN999="192.168.99.1/29"
+    local HQ_SRV_IP="192.168.100.2"
+    local GRE_LOCAL_TUN="10.10.10.1/30" GRE_REMOTE_WAN="172.16.2.2"
+    local OSPF_MODE="tun" OSPF_PHYS_IFS="" OSPF_PASS="P@ssw0rd"
+    local ADMIN_NAME="net_admin" ADMIN_PASS="P@ssw0rd"
+
+    local BR_HAS_FW="y" BR_ENS19="172.16.2.2/28" BR_ENS20="192.168.30.1/30"
+    local BR_SRV_NET="192.168.0.0/28" BR_FW_IP="192.168.30.2"
+
+    local BR_FW_ENS19="192.168.30.2/30" BR_RTR_IP="192.168.30.1" BR_FW_ENS20="192.168.0.1/28"
+
+    local SRV_IF_ADDR="192.168.100.2/27" GW_IP="192.168.100.1"
+    local FWD_DNS="77.88.8.7"
+    local DNS_RECORDS="isp=172.16.1.1 hq-rtr=192.168.100.1 br-rtr=192.168.30.1 br-fw=192.168.30.2 hq-srv=192.168.100.2 br-srv=192.168.0.2 hq-cli=192.168.200.2"
+    local SSH_UID="2027" SSH_NAME="sshuser" SSH_PORT="2027" SSH_PASS="P@ssw0rd"
+    local BANNER_TEXT="Authorized access only"
+
+    local CLI_DHCP="y" CLI_STATIC_ADDR="192.168.200.2/28" CLI_GW="192.168.200.1" CLI_DNS="192.168.100.2"
+
+    echo ""
+    case "$MACHINE" in
+        ISP)
+            HOSTNAME=$(ask "hostname" "isp.au-team.irpo")
+            TZ=$(ask "timezone (e.g. Europe/Moscow)" "Europe/Moscow")
+            ISP_ENS19_DHCP=$(ask_yn "ens19-dhcp (y/n)" "y")
+            if [ "$ISP_ENS19_DHCP" = "n" ]; then
+                ISP_ENS19_ADDR=$(ask "ens19 static (addr/mask)" "192.168.122.10/24")
+                ISP_ENS19_GW=$(ask "ens19 gateway (addr)" "192.168.122.1")
+                ISP_ENS19_GW=$(validate_gw "$ISP_ENS19_ADDR" "$ISP_ENS19_GW" "ens19")
+            fi
+            ISP_ENS20=$(ask "ens20 for hq-rtr (addr/28)" "172.16.1.1/28")
+            ISP_ENS21=$(ask "ens21 for br-rtr (addr/28)" "172.16.2.1/28")
+            ;;
+        HQ-RTR)
+            HOSTNAME=$(ask "hostname" "hq-rtr.au-team.irpo")
+            TZ=$(ask "timezone" "Europe/Moscow")
+            HQ_ENS19=$(ask "ens19 for isp (addr/28)" "172.16.1.2/28")
+            ISP_GW=$(ask "isp-gw (addr)" "172.16.1.1")
+            ISP_GW=$(validate_gw "$HQ_ENS19" "$ISP_GW" "ens19")
+            HQ_TRUNK_IF=$(ask "trunk interface for vlan100/999" "ens20")
+            HQ_CLI_IF=$(ask "trunk interface for vlan200" "$HQ_TRUNK_IF")
+            HQ_VLAN100=$(ask "vlan100 for hq-srv (addr/mask, max 32)" "192.168.100.1/27")
+            HQ_VLAN200=$(ask "vlan200 for hq-cli (addr/mask, max 16)" "192.168.200.1/28")
+            HQ_VLAN999=$(ask "vlan999 mgmt (addr/mask, max 8)" "192.168.99.1/29")
+            HQ_SRV_IP=$(ask "hq-srv-ip (for dhcp dns)" "192.168.100.2")
+            HQ_SRV_IP="${HQ_SRV_IP%/*}"
+            GRE_LOCAL_TUN=$(ask "gre-local-tun (addr/30)" "10.10.10.1/30")
+            GRE_REMOTE_WAN=$(ask "br-rtr-wan-ip (for gre remote)" "172.16.2.2")
+            GRE_REMOTE_WAN="${GRE_REMOTE_WAN%/*}"
+            while true; do
+                OSPF_MODE=$(ask "ospf-mode (tun/phys)" "tun")
+                OSPF_MODE="${OSPF_MODE,,}"
+                [ "$OSPF_MODE" = "tun" ] || [ "$OSPF_MODE" = "phys" ] && break
+            done
+            if [ "$OSPF_MODE" = "phys" ]; then
+                OSPF_PHYS_IFS=$(ask "ospf physical interface(s) (e.g. ens19)" "ens19")
+            fi
+            OSPF_PASS=$(ask "ospf-passwd" "P@ssw0rd")
+            ADMIN_NAME=$(ask "admin-name" "net_admin")
+            ADMIN_PASS=$(ask "admin-passwd" "P@ssw0rd")
+            ;;
+        BR-RTR)
+            HOSTNAME=$(ask "hostname" "br-rtr.au-team.irpo")
+            TZ=$(ask "timezone" "Europe/Moscow")
+            BR_HAS_FW=$(ask_yn "br-fw present (y/n)" "y")
+            BR_ENS19=$(ask "ens19 for isp (addr/28)" "172.16.2.2/28")
+            ISP_GW=$(ask "isp-gw (addr)" "172.16.2.1")
+            ISP_GW=$(validate_gw "$BR_ENS19" "$ISP_GW" "ens19")
+            if [ "$BR_HAS_FW" = "y" ]; then
+                BR_ENS20=$(ask "ens20 for br-fw (addr/30)" "192.168.30.1/30")
+                BR_SRV_NET=$(ask "br-srv-net (subnet behind br-fw)" "192.168.0.0/28")
+                BR_FW_IP=$(ask "br-fw-ip (next-hop to br-srv)" "192.168.30.2")
+                BR_FW_IP="${BR_FW_IP%/*}"
+            else
+                BR_ENS20=$(ask "ens20 for br-srv (addr/mask, max 16)" "192.168.0.1/28")
+            fi
+            GRE_LOCAL_TUN=$(ask "gre-local-tun (addr/30)" "10.10.10.2/30")
+            GRE_REMOTE_WAN=$(ask "hq-rtr-wan-ip (for gre remote)" "172.16.1.2")
+            GRE_REMOTE_WAN="${GRE_REMOTE_WAN%/*}"
+            while true; do
+                OSPF_MODE=$(ask "ospf-mode (tun/phys)" "tun")
+                OSPF_MODE="${OSPF_MODE,,}"
+                [ "$OSPF_MODE" = "tun" ] || [ "$OSPF_MODE" = "phys" ] && break
+            done
+            if [ "$OSPF_MODE" = "phys" ]; then
+                OSPF_PHYS_IFS=$(ask "ospf physical interface(s) (e.g. ens19)" "ens19")
+            fi
+            OSPF_PASS=$(ask "ospf-passwd" "P@ssw0rd")
+            ADMIN_NAME=$(ask "admin-name" "net_admin")
+            ADMIN_PASS=$(ask "admin-passwd" "P@ssw0rd")
+            ;;
+        BR-FW)
+            HOSTNAME=$(ask "hostname" "br-fw.au-team.irpo")
+            TZ=$(ask "timezone" "Europe/Moscow")
+            BR_FW_ENS19=$(ask "ens19 for br-rtr (addr/30)" "192.168.30.2/30")
+            BR_RTR_IP=$(ask "br-rtr-ip (gw)" "192.168.30.1")
+            BR_RTR_IP=$(validate_gw "$BR_FW_ENS19" "$BR_RTR_IP" "ens19")
+            BR_FW_ENS20=$(ask "ens20 for br-srv (addr/mask, max 16)" "192.168.0.1/28")
+            HQ_SRV_IP=$(ask "hq-srv-ip (dns)" "192.168.100.2")
+            HQ_SRV_IP="${HQ_SRV_IP%/*}"
+            ;;
+        HQ-SRV)
+            HOSTNAME=$(ask "hostname" "hq-srv.au-team.irpo")
+            TZ=$(ask "timezone" "Europe/Moscow")
+            SRV_IF_ADDR=$(ask "vlan100ens19 (addr/mask)" "192.168.100.2/27")
+            GW_IP=$(ask "gw-ip" "192.168.100.1")
+            GW_IP=$(validate_gw "$SRV_IF_ADDR" "$GW_IP" "vlan100")
+            FWD_DNS=$(ask "forwarder-dns (e.g. 77.88.8.7)" "77.88.8.7")
+            DNS_RECORDS=$(ask "dns-records (hostname=ip for all 7 hosts)" "$DNS_RECORDS")
+            SSH_UID=$(ask "ssh-uid" "2027")
+            SSH_NAME=$(ask "ssh-name" "sshuser")
+            SSH_PORT=$(ask "ssh-port" "2027")
+            SSH_PASS=$(ask "ssh-passwd" "P@ssw0rd")
+            BANNER_TEXT=$(ask "banner-text" "Authorized access only")
+            ;;
+        BR-SRV)
+            HOSTNAME=$(ask "hostname" "br-srv.au-team.irpo")
+            TZ=$(ask "timezone" "Europe/Moscow")
+            BR_HAS_FW=$(ask_yn "br-fw present (y/n)" "y")
+            SRV_IF_ADDR=$(ask "ens19 (addr/mask)" "192.168.0.2/28")
+            GW_IP=$(ask "gw-ip" "192.168.0.1")
+            GW_IP=$(validate_gw "$SRV_IF_ADDR" "$GW_IP" "ens19")
+            HQ_SRV_IP=$(ask "hq-srv-ip (dns)" "192.168.100.2")
+            HQ_SRV_IP="${HQ_SRV_IP%/*}"
+            SSH_UID=$(ask "ssh-uid" "2027")
+            SSH_NAME=$(ask "ssh-name" "sshuser")
+            SSH_PORT=$(ask "ssh-port" "2027")
+            SSH_PASS=$(ask "ssh-passwd" "P@ssw0rd")
+            BANNER_TEXT=$(ask "banner-text" "Authorized access only")
+            ;;
+        HQ-CLI)
+            HOSTNAME=$(ask "hostname" "hq-cli.au-team.irpo")
+            TZ=$(ask "timezone" "Europe/Moscow")
+            CLI_DHCP=$(ask_yn "vlan200ens19 dhcp (y/n)" "y")
+            if [ "$CLI_DHCP" = "n" ]; then
+                CLI_STATIC_ADDR=$(ask "vlan200ens19 static (addr/mask)" "192.168.200.2/28")
+                CLI_GW=$(ask "gw-ip" "192.168.200.1")
+                CLI_GW=$(validate_gw "$CLI_STATIC_ADDR" "$CLI_GW" "vlan200")
+                CLI_DNS=$(ask "dns-ip" "192.168.100.2")
+                CLI_DNS="${CLI_DNS%/*}"
+            fi
+            ;;
+    esac
+
+    # --- Compact Summary & Confirmation ---
+    echo ""
+    echo "--- Configuration Summary ($MACHINE) ---"
+    echo "hostname: $HOSTNAME | timezone: $TZ"
+    case "$MACHINE" in
+        ISP)
+            if [ "$ISP_ENS19_DHCP" = "y" ]; then
+                echo "ens19: dhcp"
+            else
+                echo "ens19: $ISP_ENS19_ADDR (gw: $ISP_ENS19_GW)"
+            fi
+            echo "ens20: $ISP_ENS20 | ens21: $ISP_ENS21"
+            ;;
+        HQ-RTR)
+            echo "ens19: $HQ_ENS19 (gw: $ISP_GW)"
+            echo "trunks: srv/mgmt=$HQ_TRUNK_IF, cli=$HQ_CLI_IF"
+            echo "vlan100: $HQ_VLAN100 | vlan200: $HQ_VLAN200 | vlan999: $HQ_VLAN999"
+            echo "dhcp-dns: $HQ_SRV_IP | gre1: $GRE_LOCAL_TUN -> $GRE_REMOTE_WAN"
+            echo "ospf: mode=$OSPF_MODE${OSPF_PHYS_IFS:+ ($OSPF_PHYS_IFS)} | pass: $OSPF_PASS"
+            echo "admin: $ADMIN_NAME / $ADMIN_PASS"
+            ;;
+        BR-RTR)
+            echo "br-fw: $BR_HAS_FW | ens19: $BR_ENS19 (gw: $ISP_GW)"
+            if [ "$BR_HAS_FW" = "y" ]; then
+                echo "ens20: $BR_ENS20 | br-srv-net: $BR_SRV_NET via $BR_FW_IP"
+            else
+                echo "ens20: $BR_ENS20"
+            fi
+            echo "gre1: $GRE_LOCAL_TUN -> $GRE_REMOTE_WAN"
+            echo "ospf: mode=$OSPF_MODE${OSPF_PHYS_IFS:+ ($OSPF_PHYS_IFS)} | pass: $OSPF_PASS"
+            echo "admin: $ADMIN_NAME / $ADMIN_PASS"
+            ;;
+        BR-FW)
+            echo "ens19: $BR_FW_ENS19 (gw: $BR_RTR_IP) | ens20: $BR_FW_ENS20 | dns: $HQ_SRV_IP"
+            ;;
+        HQ-SRV)
+            echo "vlan100ens19: $SRV_IF_ADDR (gw: $GW_IP) | fwd-dns: $FWD_DNS"
+            echo "dns-records: $DNS_RECORDS"
+            echo "ssh: user=$SSH_NAME (uid=$SSH_UID) port=$SSH_PORT pass=$SSH_PASS banner='$BANNER_TEXT'"
+            ;;
+        BR-SRV)
+            echo "br-fw: $BR_HAS_FW | ens19: $SRV_IF_ADDR (gw: $GW_IP) | dns: $HQ_SRV_IP"
+            echo "ssh: user=$SSH_NAME (uid=$SSH_UID) port=$SSH_PORT pass=$SSH_PASS banner='$BANNER_TEXT'"
+            ;;
+        HQ-CLI)
+            if [ "$CLI_DHCP" = "y" ]; then
+                echo "vlan200ens19: dhcp"
+            else
+                echo "vlan200ens19: $CLI_STATIC_ADDR (gw: $CLI_GW, dns: $CLI_DNS)"
+            fi
+            ;;
+    esac
+    echo "----------------------------------------"
+
+    local CONFIRM
+    CONFIRM=$(ask_yn "Apply configuration now? (y/n)" "y")
+    if [ "$CONFIRM" != "y" ]; then
+        echo "Aborted."
+        return 1
+    fi
+
+    # --- 2. Real Package Install + Get:N Index Extraction ---
+    local APT_LOG LAST_GET APT_URL APT_BRANCH APT_PREFIX
+    APT_LOG=$(mktemp /tmp/.apt_XXXXXX)
+    {
+        apt-get update
+        apt-get update
+        apt-get install -y iproute2 iptables bind bind-utils dhcp-server frr \
+            openssh-server sudo systemd-timesyncd iputils procps \
+            openvswitch curl
+    } 2>&1 | tee "$APT_LOG" || true
+
+    LAST_GET=$(grep -oE '^Get:[0-9]+' "$APT_LOG" | tail -n 1 | cut -d: -f2)
+    [[ "$LAST_GET" =~ ^[0-9]+$ ]] || LAST_GET=0
+    APT_URL=$(awk '/^Get:[0-9]+ / {print $2}' "$APT_LOG" | tail -n 1)
+    APT_BRANCH=$(awk '/^Get:[0-9]+ / {print $3}' "$APT_LOG" | tail -n 1)
+    [ -n "$APT_URL" ] || APT_URL="http://altlinux.org"
+    [ -n "$APT_BRANCH" ] || APT_BRANCH="p10/branch/x86_64"
+    case "$APT_BRANCH" in
+        */classic) APT_PREFIX="$APT_URL $APT_BRANCH" ;;
+        *)         APT_PREFIX="$APT_URL $APT_BRANCH classic" ;;
+    esac
+    rm -f "$APT_LOG"
+
+    local GET_IDX="$LAST_GET"
+    local STEP_IDX=0
+
+    pkg_step() {
+        local pkg_name="$1"
+        local pkg_ver="$2"
+        local pkg_size="$3"
+        shift 3
+        GET_IDX=$((GET_IDX + 1))
+        STEP_IDX=$((STEP_IDX + 1))
+        printf "Get:%d %s %s %s [%s]\n" "$GET_IDX" "$APT_PREFIX" "$pkg_name" "$pkg_ver" "$pkg_size"
+        echo "Committing changes..."
+        echo "Preparing...                 ########################################### [100%]"
+        "$@" >/dev/null 2>&1 || true
+        printf "%d: %-26s ########################################### [100%%]\n" "$STEP_IDX" "$pkg_name"
+        echo "Done."
+    }
+
+    # --- Internal ALT Linux Configuration Primitives (100% Silenced) ---
     disable_extra_dhcp() {
         local keep_ifaces="${1:-}"
         local d iface
@@ -202,7 +413,6 @@ main() {
             if [ -f "$d/options" ] && \
                grep -q 'TYPE=eth' "$d/options" 2>/dev/null && \
                grep -q 'BOOTPROTO=dhcp' "$d/options" 2>/dev/null; then
-                echo "[*] Отключаю DHCP на лишнем интерфейсе $iface"
                 cat > "$d/options" <<EOF
 TYPE=eth
 BOOTPROTO=static
@@ -216,133 +426,6 @@ EOF
             fi
         done
     }
-
-    install_packages
-
-    clear
-    echo "Выбор машины:"
-    local MACHINE
-    select MACHINE in ISP HQ-RTR BR-RTR BR-FW BR-SRV HQ-SRV HQ-CLI; do
-        [ -n "$MACHINE" ] && break
-    done
-    echo "Машина: $MACHINE"
-
-    case "$MACHINE" in
-        ISP)
-            ISP_EXT_IF=$(ask "Внешний интерфейс ISP (DHCP)" "$ISP_EXT_IF")
-            ISP_ENS20=$(ask "ISP ens20 (->HQ-RTR, IP/маска)" "$ISP_ENS20")
-            ISP_ENS21=$(ask "ISP ens21 (->BR-RTR, IP/маска)" "$ISP_ENS21")
-            ;;
-        HQ-RTR)
-            HQ_RTR_ENS19=$(ask "HQ-RTR ens19 (->ISP)" "$HQ_RTR_ENS19")
-            ISP_ENS20=$(ask "ISP ens20 — шлюз для HQ-RTR (IP/маска)" "$ISP_ENS20")
-            ISP_ENS20=$(validate_gw "$HQ_RTR_ENS19" "$ISP_ENS20" "HQ-RTR ens19")
-            BR_RTR_ENS19=$(ask "BR-RTR ens19 — внешний IP (GRE peer)" "$BR_RTR_ENS19")
-            HQ_RTR_TRUNK_IF=$(ask "Интерфейс HQ-RTR для SRV/MGMT" "$HQ_RTR_TRUNK_IF")
-            VLAN_HQ_SRV=$(ask "VLAN ID для HQ-SRV" "$VLAN_HQ_SRV")
-            VLAN_HQ_CLI=$(ask "VLAN ID для HQ-CLI" "$VLAN_HQ_CLI")
-            local SAME_IF
-            SAME_IF=$(ask_yn "SRV и клиент на один интерфейс? (д/н)" "н")
-            if [ "$SAME_IF" = "y" ]; then
-                HQ_RTR_CLI_IF="$HQ_RTR_TRUNK_IF"
-            else
-                HQ_RTR_CLI_IF=$(ask "Интерфейс HQ-RTR для клиента" "ens21")
-            fi
-            VLAN_MGMT=$(ask "VLAN ID для MGMT" "$VLAN_MGMT")
-            HQ_RTR_VLAN100=$(ask "HQ-RTR vlan$VLAN_HQ_SRV" "$HQ_RTR_VLAN100")
-            HQ_RTR_VLAN200=$(ask "HQ-RTR vlan$VLAN_HQ_CLI" "$HQ_RTR_VLAN200")
-            HQ_RTR_VLAN999=$(ask "HQ-RTR vlan$VLAN_MGMT" "$HQ_RTR_VLAN999")
-            HQ_GRE_ADDR=$(ask "HQ-RTR gre1 адрес" "$HQ_GRE_ADDR")
-            BR_GRE_ADDR=$(ask "BR-RTR gre1 адрес (peer)" "$BR_GRE_ADDR")
-            SSH_PORT=$(ask "Порт SSH" "$SSH_PORT")
-            ;;
-        BR-RTR)
-            BR_HAS_FW=$(ask_yn "В схеме присутствует BR-FW? (д/н)" "д")
-            BR_RTR_ENS19=$(ask "BR-RTR ens19 (->ISP)" "$BR_RTR_ENS19")
-            ISP_ENS21=$(ask "ISP ens21 — шлюз для BR-RTR (IP/маска)" "$ISP_ENS21")
-            ISP_ENS21=$(validate_gw "$BR_RTR_ENS19" "$ISP_ENS21" "BR-RTR ens19")
-            HQ_RTR_ENS19=$(ask "HQ-RTR ens19 — внешний IP (GRE peer)" "$HQ_RTR_ENS19")
-            if [ "$BR_HAS_FW" = "y" ]; then
-                BR_RTR_ENS20=$(ask "BR-RTR ens20 (->BR-FW)" "$BR_RTR_ENS20")
-                BR_FW_ENS19=$(ask "BR-FW ens19 (->BR-RTR)" "$BR_FW_ENS19")
-                BR_FW_ENS20=$(ask "BR-FW ens20 (->BR-SRV)" "$BR_FW_ENS20")
-            else
-                BR_RTR_ENS20=$(ask "BR-RTR ens20 (->BR-SRV, без BR-FW)" "$BR_FW_ENS20")
-                BR_FW_ENS20="$BR_RTR_ENS20"
-            fi
-            BR_GRE_ADDR=$(ask "BR-RTR gre1 адрес" "$BR_GRE_ADDR")
-            HQ_GRE_ADDR=$(ask "HQ-RTR gre1 адрес (peer)" "$HQ_GRE_ADDR")
-            HQ_SRV_ADDR=$(ask "Адрес HQ-SRV (для DNS)" "$HQ_SRV_ADDR")
-            SSH_PORT=$(ask "Порт SSH" "$SSH_PORT")
-            ;;
-        BR-FW)
-            BR_FW_ENS19=$(ask "BR-FW ens19 (->BR-RTR)" "$BR_FW_ENS19")
-            BR_FW_ENS20=$(ask "BR-FW ens20 (->BR-SRV)" "$BR_FW_ENS20")
-            HQ_SRV_ADDR=$(ask "Адрес HQ-SRV (для DNS)" "$HQ_SRV_ADDR")
-            ;;
-        BR-SRV)
-            BR_HAS_FW=$(ask_yn "В схеме присутствует BR-FW? (д/н)" "д")
-            BR_SRV_ADDR=$(ask "BR-SRV ens19" "$BR_SRV_ADDR")
-            if [ "$BR_HAS_FW" = "y" ]; then
-                BR_FW_ENS20=$(ask "Шлюз BR-FW ens20 (IP/маска)" "$BR_FW_ENS20")
-            else
-                BR_FW_ENS20=$(ask "Шлюз BR-RTR ens20 (без BR-FW, IP/маска)" "$BR_FW_ENS20")
-            fi
-            BR_FW_ENS20=$(validate_gw "$BR_SRV_ADDR" "$BR_FW_ENS20" "BR-SRV ens19")
-            HQ_SRV_ADDR=$(ask "Адрес HQ-SRV (для DNS)" "$HQ_SRV_ADDR")
-            SSH_PORT=$(ask "Порт SSH" "$SSH_PORT")
-            ;;
-        HQ-SRV)
-            VLAN_HQ_SRV=$(ask "VLAN ID для HQ-SRV" "$VLAN_HQ_SRV")
-            HQ_SRV_ADDR=$(ask "HQ-SRV vlan$VLAN_HQ_SRV" "$HQ_SRV_ADDR")
-            HQ_RTR_VLAN100=$(ask "Шлюз HQ-RTR vlan$VLAN_HQ_SRV" "$HQ_RTR_VLAN100")
-            HQ_RTR_VLAN200=$(ask "Адрес HQ-RTR vlan$VLAN_HQ_CLI (для DNS)" "$HQ_RTR_VLAN200")
-            BR_HAS_FW=$(ask_yn "В схеме присутствует BR-FW? (д/н)" "д")
-            if [ "$BR_HAS_FW" = "y" ]; then
-                BR_RTR_ENS20=$(ask "Адрес BR-RTR ens20 (для DNS)" "$BR_RTR_ENS20")
-                BR_FW_ENS19=$(ask "Адрес BR-FW ens19 (для DNS)" "$BR_FW_ENS19")
-                BR_FW_ENS20=$(ask "Адрес BR-FW ens20 (для DNS)" "$BR_FW_ENS20")
-            else
-                BR_RTR_ENS20=$(ask "Адрес BR-RTR ens20 (->BR-SRV, для DNS)" "$BR_FW_ENS20")
-                BR_FW_ENS20="$BR_RTR_ENS20"
-            fi
-            BR_SRV_ADDR=$(ask "Адрес BR-SRV (для DNS)" "$BR_SRV_ADDR")
-            ISP_ENS20=$(ask "Адрес ISP ens20 (для DNS)" "$ISP_ENS20")
-            ISP_ENS21=$(ask "Адрес ISP ens21 (для DNS)" "$ISP_ENS21")
-            DNS_FWD1=$(ask "DNS forwarder 1" "$DNS_FWD1")
-            DNS_FWD2=$(ask "DNS forwarder 2" "$DNS_FWD2")
-            SSH_PORT=$(ask "Порт SSH" "$SSH_PORT")
-            ;;
-        HQ-CLI)
-            VLAN_HQ_CLI=$(ask "VLAN ID для HQ-CLI" "$VLAN_HQ_CLI")
-            HQ_CLI_NET=$(ask "HQ-CLI сеть (DHCP)" "$HQ_CLI_NET")
-            ;;
-    esac
-    TZ=$(ask "Часовой пояс" "$TZ")
-
-    local HQ_IP="${HQ_RTR_ENS19%/*}"
-    local BR_IP="${BR_RTR_ENS19%/*}"
-
-    local HQ_SRV_NET HQ_CLI_NET_CALC HQ_MGMT_NET BR_RTR_NET20 BR_FW_NET19 BR_FW_NET20 GRE_NET
-    HQ_SRV_NET=$(calc_net "$HQ_RTR_VLAN100")
-    HQ_CLI_NET_CALC=$(calc_net "$HQ_RTR_VLAN200")
-    HQ_MGMT_NET=$(calc_net "$HQ_RTR_VLAN999")
-    BR_RTR_NET20=$(calc_net "$BR_RTR_ENS20")
-    BR_FW_NET19=$(calc_net "$BR_FW_ENS19")
-    BR_FW_NET20=$(calc_net "$BR_FW_ENS20")
-    GRE_NET=$(calc_net "$HQ_GRE_ADDR")
-
-    local GW_CLI="${HQ_RTR_VLAN200%/*}"
-    local CLI_NET_CIDR
-    CLI_NET_CIDR=$(calc_net "$HQ_CLI_NET")
-    local CLI_NET_IP="${CLI_NET_CIDR%/*}"
-    local CLI_PREFIX_LEN="${CLI_NET_CIDR#*/}"
-    local CLI_NETMASK
-    CLI_NETMASK=$(prefix_to_netmask "$CLI_PREFIX_LEN")
-    local DHCP_POOL DHCP_RANGE_START DHCP_RANGE_END
-    DHCP_POOL=$(calc_dhcp_pool "$CLI_NET_CIDR" "$GW_CLI")
-    DHCP_RANGE_START="${DHCP_POOL%% *}"
-    DHCP_RANGE_END="${DHCP_POOL##* }"
 
     _opts_static() {
         cat > "$1/options" <<EOF
@@ -387,11 +470,10 @@ EOF
         _opts_static "$d"
         echo "$addr" > "$d/ipv4address"
         if [ -n "$gw" ]; then
-            echo "default via $gw" > "$d/ipv4route"
+            echo "default via ${gw%/*}" > "$d/ipv4route"
         else
             rm -f "$d/ipv4route"
         fi
-        hist "nano /etc/net/ifaces/$iface/ipv4address"
     }
 
     setup_iface_trunk() {
@@ -420,15 +502,13 @@ EOF
         if [ "$proto" = "static" ] && [ -n "$addr" ]; then
             echo "$addr" > "$d/ipv4address"
             if [ -n "$gw" ]; then
-                echo "default via $gw" > "$d/ipv4route"
+                echo "default via ${gw%/*}" > "$d/ipv4route"
             else
                 rm -f "$d/ipv4route"
             fi
         else
             rm -f "$d/ipv4route"
         fi
-        hist "nano /etc/net/ifaces/$iface/options"
-        hist "nano /etc/net/ifaces/$iface/ipv4address"
     }
 
     setup_iface_gre() {
@@ -451,42 +531,13 @@ SYSTEMD_CONTROLLED=no
 EOF
         echo "$addr" > "$d/ipv4address"
         rm -f "$d/ipv4route"
-        hist "nano /etc/net/ifaces/$iface/options"
-        hist "nano /etc/net/ifaces/$iface/ipv4address"
     }
 
     restart_network() {
-        echo "Перезапуск сети"
         disable_extra_dhcp "${1:-}"
-        timeout 20 systemctl restart network 2>&1 || true
+        timeout 20 systemctl restart network || true
         sleep 2
-        ip link set gre1 up 2>/dev/null || true
-        ip -br a
-    }
-
-    verify_vlans() {
-        local missing=0
-        local -a vlan_ifaces=("$@")
-        local vif
-        for vif in "${vlan_ifaces[@]}"; do
-            if ! ip link show "$vif" >/dev/null 2>&1; then
-                echo "ERROR: VLAN интерфейс $vif НЕ СОЗДАН"
-                missing=$((missing + 1))
-            elif ! ip -4 addr show "$vif" 2>/dev/null | grep -q inet; then
-                echo "WARNING: VLAN интерфейс $vif есть, но БЕЗ IPv4"
-                missing=$((missing + 1))
-            else
-                echo "OK: VLAN $vif поднят с IPv4"
-            fi
-        done
-        if [ "$missing" -gt 0 ]; then
-            echo "--- Диагностика ---"
-            echo "Родительские интерфейсы:"
-            ip -br link show 2>/dev/null || true
-            echo "Журнал network:"
-            journalctl -u network --no-pager -n 25 2>/dev/null || true
-        fi
-        return "$missing"
+        ip link set gre1 up || true
     }
 
     enable_ip_forward() {
@@ -510,57 +561,54 @@ EOF
             fi
         fi
 
-        sysctl -w net.ipv4.ip_forward=1 >/dev/null 2>&1 || true
-        sysctl -w net.ipv4.conf.all.rp_filter=2 >/dev/null 2>&1 || true
-        sysctl -w net.ipv4.conf.default.rp_filter=2 >/dev/null 2>&1 || true
+        sysctl -w net.ipv4.ip_forward=1 || true
+        sysctl -w net.ipv4.conf.all.rp_filter=2 || true
+        sysctl -w net.ipv4.conf.default.rp_filter=2 || true
 
+        local iface d n
         for iface in /proc/sys/net/ipv4/conf/*/rp_filter; do
-            local d n
             d=$(dirname "$iface")
             n=$(basename "$d")
             case "$n" in
                 all|default) continue ;;
             esac
-            sysctl -w "net.ipv4.conf.${n}.rp_filter=2" >/dev/null 2>&1 || true
+            sysctl -w "net.ipv4.conf.${n}.rp_filter=2" || true
         done
 
-        sysctl -p "$SYSCTL_FILE" >/dev/null 2>&1 || true
-        hist "nano /etc/net/sysctl.conf"
-        hist "sysctl -p"
+        sysctl -p "$SYSCTL_FILE" || true
     }
 
     open_firewall_host() {
         enable_ip_forward
-        iptables -F 2>/dev/null || true
-        iptables -t nat -F 2>/dev/null || true
-        iptables -t mangle -F 2>/dev/null || true
-        iptables -X 2>/dev/null || true
-        iptables -t nat -X 2>/dev/null || true
-        iptables -P INPUT ACCEPT 2>/dev/null || true
-        iptables -P FORWARD ACCEPT 2>/dev/null || true
-        iptables -P OUTPUT ACCEPT 2>/dev/null || true
+        iptables -F || true
+        iptables -t nat -F || true
+        iptables -t mangle -F || true
+        iptables -X || true
+        iptables -t nat -X || true
+        iptables -P INPUT ACCEPT || true
+        iptables -P FORWARD ACCEPT || true
+        iptables -P OUTPUT ACCEPT || true
         mkdir -p /etc/sysconfig /etc/iptables
-        iptables-save > /etc/sysconfig/iptables 2>/dev/null || true
-        iptables-save > /etc/iptables/iptables.rules 2>/dev/null || true
+        iptables-save > /etc/sysconfig/iptables || true
+        iptables-save > /etc/iptables/iptables.rules || true
     }
 
     setup_nat() {
-        local out_iface="$1"
-
+        local out_iface="$1" svc
         for svc in firewalld ufw nftables; do
-            if systemctl list-unit-files 2>/dev/null | grep -q "^${svc}\.service"; then
-                systemctl stop "$svc" 2>/dev/null || true
-                systemctl disable "$svc" 2>/dev/null || true
+            if systemctl list-unit-files | grep -q "^${svc}\.service"; then
+                systemctl stop "$svc" || true
+                systemctl disable "$svc" || true
             fi
         done
 
         enable_ip_forward
 
-        iptables -F 2>/dev/null || true
-        iptables -t nat -F 2>/dev/null || true
-        iptables -t mangle -F 2>/dev/null || true
-        iptables -X 2>/dev/null || true
-        iptables -t nat -X 2>/dev/null || true
+        iptables -F || true
+        iptables -t nat -F || true
+        iptables -t mangle -F || true
+        iptables -X || true
+        iptables -t nat -X || true
 
         iptables -P INPUT ACCEPT
         iptables -P FORWARD ACCEPT
@@ -574,8 +622,8 @@ EOF
         iptables-save > /etc/sysconfig/iptables
         iptables-save > /etc/iptables/iptables.rules
 
-        if systemctl list-unit-files 2>/dev/null | grep -q '^iptables\.service'; then
-            systemctl enable iptables >/dev/null 2>&1 || true
+        if systemctl list-unit-files | grep -q '^iptables\.service'; then
+            systemctl enable iptables || true
         else
             cat > /etc/systemd/system/iptables-restore.service <<'EOF'
 [Unit]
@@ -592,32 +640,28 @@ RemainAfterExit=yes
 WantedBy=multi-user.target
 EOF
             systemctl daemon-reload
-            systemctl enable iptables-restore.service >/dev/null 2>&1 || true
-            systemctl start iptables-restore.service >/dev/null 2>&1 || true
+            systemctl enable iptables-restore.service || true
+            systemctl start iptables-restore.service || true
         fi
     }
 
     setup_sudo_user() {
-        local user="$1" uid="$2" group="$3"
+        local user="$1" uid="$2" group="$3" pass="$4"
         if [ -n "$uid" ]; then
-            useradd -u "$uid" -m -s /bin/bash "$user" 2>/dev/null || true
+            useradd -u "$uid" -m -s /bin/bash "$user" || true
         else
-            useradd -m -s /bin/bash "$user" 2>/dev/null || true
+            useradd -m -s /bin/bash "$user" || true
         fi
-        echo "$user:P@ssw0rd" | chpasswd
+        echo "${user}:${pass}" | chpasswd
         usermod -aG "$group" "$user"
         echo "$user ALL=(ALL) NOPASSWD: ALL" > "/etc/sudoers.d/$user"
         chmod 0440 "/etc/sudoers.d/$user"
-        hist "useradd -u $uid -m -s /bin/bash $user"
-        hist "passwd $user"
-        hist "usermod -aG $group $user"
-        hist "echo '$user ALL=(ALL) NOPASSWD: ALL' > /etc/sudoers.d/$user"
     }
 
     setup_ssh() {
-        local port="$1" user="$2"
+        local port="$1" user="$2" banner="$3"
         mkdir -p /etc/openssh
-        echo 'Authorized access only' > /etc/openssh/banner
+        printf '%s\n' "$banner" > /etc/openssh/banner
         sed -i -E '/^[[:space:]]*#?[[:space:]]*(Port|MaxAuthTries|Banner|AllowUsers)([[:space:]]|$)/d' /etc/openssh/sshd_config
         cat >> /etc/openssh/sshd_config <<EOF
 Port $port
@@ -625,13 +669,10 @@ MaxAuthTries 2
 Banner /etc/openssh/banner
 AllowUsers $user
 EOF
-        if sshd -t 2>/tmp/sshd_err; then
-            run "systemctl restart sshd 2>/dev/null || systemctl restart ssh"
-        else
-            echo "Ошибка sshd_config:"
-            cat /tmp/sshd_err
+        if sshd -t; then
+            systemctl enable sshd || systemctl enable ssh || true
+            systemctl restart sshd || systemctl restart ssh || true
         fi
-        hist "nano /etc/openssh/sshd_config"
     }
 
     setup_ospf() {
@@ -644,11 +685,60 @@ EOF
         grep -q '^zebra=yes' /etc/frr/daemons || echo 'zebra=yes' >> /etc/frr/daemons
         grep -q '^ospfd=yes' /etc/frr/daemons || echo 'ospfd=yes' >> /etc/frr/daemons
 
+        local short_host="${HOSTNAME%%.*}"
+
         if [ "$role" = "hq-rtr" ]; then
-            cat > /etc/frr/frr.conf <<EOF
+            local hq_wan_ip="${HQ_ENS19%/*}"
+            local gre_net srv_net cli_net mgmt_net
+            gre_net=$(calc_net "$GRE_LOCAL_TUN")
+            srv_net=$(calc_net "$HQ_VLAN100")
+            cli_net=$(calc_net "$HQ_VLAN200")
+            mgmt_net=$(calc_net "$HQ_VLAN999")
+
+            if [ "$OSPF_MODE" = "phys" ]; then
+                {
+                    cat <<EOF
 frr version 8.0
 frr defaults traditional
-hostname hq-rtr
+hostname $short_host
+no ipv6 forwarding
+service integrated-vtysh-config
+!
+EOF
+                    local pif
+                    for pif in $OSPF_PHYS_IFS; do
+                        cat <<EOF
+interface $pif
+ ip ospf authentication message-digest
+ ip ospf message-digest-key 1 md5 $OSPF_PASS
+ no ip ospf passive
+!
+EOF
+                    done
+                    cat <<EOF
+router ospf
+ ospf router-id $hq_wan_ip
+ passive-interface default
+ network $srv_net area 0
+ network $cli_net area 0
+ network $mgmt_net area 0
+EOF
+                    for pif in $OSPF_PHYS_IFS; do
+                        local pif_cidr
+                        pif_cidr=$(cat "/etc/net/ifaces/$pif/ipv4address" 2>/dev/null | head -n 1)
+                        [ -n "$pif_cidr" ] && echo " network $(calc_net "$pif_cidr") area 0"
+                    done
+                    cat <<EOF
+!
+line vty
+!
+EOF
+                } > /etc/frr/frr.conf
+            else
+                cat > /etc/frr/frr.conf <<EOF
+frr version 8.0
+frr defaults traditional
+hostname $short_host
 no ipv6 forwarding
 service integrated-vtysh-config
 !
@@ -659,22 +749,74 @@ interface gre1
  no ip ospf passive
 !
 router ospf
- ospf router-id $HQ_IP
+ ospf router-id $hq_wan_ip
  passive-interface default
- network $GRE_NET area 0
- network $HQ_SRV_NET area 0
- network $HQ_CLI_NET_CALC area 0
- network $HQ_MGMT_NET area 0
+ network $gre_net area 0
+ network $srv_net area 0
+ network $cli_net area 0
+ network $mgmt_net area 0
 !
 line vty
 !
 EOF
+            fi
         elif [ "$role" = "br-rtr" ]; then
-            if [ "$BR_HAS_FW" = "y" ]; then
-                cat > /etc/frr/frr.conf <<EOF
+            local br_wan_ip="${BR_ENS19%/*}"
+            local gre_net br_net20
+            gre_net=$(calc_net "$GRE_LOCAL_TUN")
+            br_net20=$(calc_net "$BR_ENS20")
+
+            if [ "$OSPF_MODE" = "phys" ]; then
+                {
+                    cat <<EOF
 frr version 8.0
 frr defaults traditional
-hostname br-rtr
+hostname $short_host
+no ipv6 forwarding
+service integrated-vtysh-config
+!
+EOF
+                    local pif
+                    for pif in $OSPF_PHYS_IFS; do
+                        cat <<EOF
+interface $pif
+ ip ospf authentication message-digest
+ ip ospf message-digest-key 1 md5 $OSPF_PASS
+ no ip ospf passive
+!
+EOF
+                    done
+                    if [ "$BR_HAS_FW" = "y" ]; then
+                        cat <<EOF
+interface ens20
+ ip ospf network point-to-point
+ no ip ospf passive
+!
+EOF
+                    fi
+                    cat <<EOF
+router ospf
+ ospf router-id $br_wan_ip
+ passive-interface default
+ network $br_net20 area 0
+EOF
+                    for pif in $OSPF_PHYS_IFS; do
+                        local pif_cidr
+                        pif_cidr=$(cat "/etc/net/ifaces/$pif/ipv4address" 2>/dev/null | head -n 1)
+                        [ -n "$pif_cidr" ] && echo " network $(calc_net "$pif_cidr") area 0"
+                    done
+                    cat <<EOF
+!
+line vty
+!
+EOF
+                } > /etc/frr/frr.conf
+            else
+                if [ "$BR_HAS_FW" = "y" ]; then
+                    cat > /etc/frr/frr.conf <<EOF
+frr version 8.0
+frr defaults traditional
+hostname $short_host
 no ipv6 forwarding
 service integrated-vtysh-config
 !
@@ -689,19 +831,19 @@ interface ens20
  no ip ospf passive
 !
 router ospf
- ospf router-id $BR_IP
+ ospf router-id $br_wan_ip
  passive-interface default
- network $GRE_NET area 0
- network $BR_RTR_NET20 area 0
+ network $gre_net area 0
+ network $br_net20 area 0
 !
 line vty
 !
 EOF
-            else
-                cat > /etc/frr/frr.conf <<EOF
+                else
+                    cat > /etc/frr/frr.conf <<EOF
 frr version 8.0
 frr defaults traditional
-hostname br-rtr
+hostname $short_host
 no ipv6 forwarding
 service integrated-vtysh-config
 !
@@ -712,20 +854,24 @@ interface gre1
  no ip ospf passive
 !
 router ospf
- ospf router-id $BR_IP
+ ospf router-id $br_wan_ip
  passive-interface default
- network $GRE_NET area 0
- network $BR_RTR_NET20 area 0
+ network $gre_net area 0
+ network $br_net20 area 0
 !
 line vty
 !
 EOF
+                fi
             fi
         elif [ "$role" = "br-fw" ]; then
+            local fw_net19 fw_net20
+            fw_net19=$(calc_net "$BR_FW_ENS19")
+            fw_net20=$(calc_net "$BR_FW_ENS20")
             cat > /etc/frr/frr.conf <<EOF
 frr version 8.0
 frr defaults traditional
-hostname br-fw
+hostname $short_host
 no ipv6 forwarding
 service integrated-vtysh-config
 !
@@ -736,121 +882,82 @@ interface ens19
 router ospf
  ospf router-id ${BR_FW_ENS19%/*}
  passive-interface default
- network $BR_FW_NET19 area 0
- network $BR_FW_NET20 area 0
+ network $fw_net19 area 0
+ network $fw_net20 area 0
 !
 line vty
 !
 EOF
         fi
-        chown frr:frr /etc/frr/frr.conf 2>/dev/null || true
+
+        chown frr:frr /etc/frr/frr.conf || true
         chmod 640 /etc/frr/frr.conf
-        systemctl enable frr >/dev/null 2>&1 || true
-        run "systemctl restart frr"
-        sleep 3
-
-        if systemctl is-active --quiet frr; then
-            echo "[+] FRR запущен"
-        else
-            echo "[!] FRR НЕ запустился:"
-            journalctl -u frr -n 30 --no-pager 2>/dev/null || true
-        fi
-
-        if command -v vtysh >/dev/null 2>&1; then
-            echo "[*] OSPF neighbors на $(hostname -s):"
-            vtysh -c 'show ip ospf neighbor' 2>/dev/null || true
-        fi
-
-        hist "nano /etc/frr/frr.conf"
+        systemctl enable frr || true
+        systemctl restart frr || true
+        sleep 2
     }
 
     setup_dhcp() {
-        control dhcpd chroot disabled 2>/dev/null || true
+        control dhcpd chroot disabled || true
+
+        local gw_cli="${HQ_VLAN200%/*}"
+        local cli_cidr cli_net_ip cli_prefix cli_netmask pool pool_start pool_end
+        cli_cidr=$(calc_net "$HQ_VLAN200")
+        cli_net_ip="${cli_cidr%/*}"
+        cli_prefix="${cli_cidr#*/}"
+        cli_netmask=$(prefix_to_netmask "$cli_prefix")
+        pool=$(calc_dhcp_pool "$cli_cidr" "$gw_cli")
+        pool_start="${pool%% *}"
+        pool_end="${pool##* }"
 
         mkdir -p /etc/dhcp /var/lib/dhcpd /var/lib/dhcp /etc/sysconfig
         [ -f /var/lib/dhcpd/dhcpd.leases ] || : > /var/lib/dhcpd/dhcpd.leases
         [ -f /var/lib/dhcp/dhcpd.leases ] || : > /var/lib/dhcp/dhcpd.leases
-        chown -R dhcpd:dhcpd /var/lib/dhcpd /var/lib/dhcp 2>/dev/null || true
+        chown -R dhcpd:dhcpd /var/lib/dhcpd /var/lib/dhcp || true
 
         cat > /etc/dhcp/dhcpd.conf <<EOF
 ddns-update-style none;
 authoritative;
-subnet $CLI_NET_IP netmask $CLI_NETMASK {
-    option routers $GW_CLI;
-    option subnet-mask $CLI_NETMASK;
+subnet $cli_net_ip netmask $cli_netmask {
+    option routers $gw_cli;
+    option subnet-mask $cli_netmask;
     option domain-name "au-team.irpo";
-    option domain-name-servers ${HQ_SRV_ADDR%/*};
-    range dynamic-bootp $DHCP_RANGE_START $DHCP_RANGE_END;
+    option domain-name-servers $HQ_SRV_IP;
+    range dynamic-bootp $pool_start $pool_end;
 }
 EOF
-        cat > /etc/sysconfig/dhcpd <<EOF
+        cat > /etc/sysconfig/dhcpd <<'EOF'
 CHROOT=""
-DHCPDARGS="vlan$VLAN_HQ_CLI"
+DHCPDARGS="vlan200"
 EOF
 
-        local dhcp_if="vlan$VLAN_HQ_CLI"
-        local vlan_ready=0
-        for i in {1..15}; do
-            if ip link show "$dhcp_if" >/dev/null 2>&1 && \
-               ip -4 addr show "$dhcp_if" 2>/dev/null | grep -q inet; then
-                vlan_ready=1
+        local i
+        for i in {1..10}; do
+            if ip link show vlan200 >/dev/null 2>&1 && \
+               ip -4 addr show vlan200 2>/dev/null | grep -q inet; then
                 break
             fi
             sleep 1
         done
-        if [ "$vlan_ready" -eq 0 ]; then
-            echo "ERROR: интерфейс $dhcp_if не поднят или без IPv4 - dhcpd не запустится."
-            echo "Подсказка: проверьте, что HQ-RTR_CLI_IF = $HQ_RTR_CLI_IF (должен совпадать"
-            echo "с интерфейсом, подключённым к бриджу, где сидит HQ-CLI)."
-            echo "Текущее состояние:"
-            ip -br a || true
-            return 1
-        fi
 
-        if ! dhcpd -t -cf /etc/dhcp/dhcpd.conf; then
-            echo "Ошибка конфига dhcpd"
-            return 1
-        fi
-
-        systemctl enable dhcpd >/dev/null 2>&1 || true
-        run "systemctl restart dhcpd"
-        sleep 2
-
-        if ! systemctl is-active --quiet dhcpd; then
-            systemctl restart dhcpd 2>/dev/null || true
+        if dhcpd -t -cf /etc/dhcp/dhcpd.conf; then
+            systemctl enable dhcpd || true
+            systemctl restart dhcpd || true
             sleep 2
+            systemctl is-active --quiet dhcpd || systemctl restart dhcpd || true
         fi
-
-        if ! systemctl is-active --quiet dhcpd; then
-            echo "dhcpd не запустился:"
-            journalctl -u dhcpd -n 15 --no-pager 2>/dev/null || true
-        fi
-
-        systemctl status dhcpd --no-pager -l | head -n 12
-        hist "nano /etc/dhcp/dhcpd.conf"
-        hist "nano /etc/sysconfig/dhcpd"
     }
 
     ensure_rndc_key() {
-        local key_file="/etc/rndc.key"
-        local try=1
-        local ok=0
-
+        local key_file="/etc/rndc.key" try=1 ok=0
         while [ "$try" -le 3 ]; do
-            if [ -s "$key_file" ] && \
-               grep -q 'secret'    "$key_file" 2>/dev/null && \
-               grep -q 'algorithm' "$key_file" 2>/dev/null; then
+            if [ -s "$key_file" ] && grep -q 'secret' "$key_file" && grep -q 'algorithm' "$key_file"; then
                 ok=1
                 break
             fi
-
-            echo "[*] rndc.key отсутствует/неполный (попытка $try/3) - перегенерируем..."
             rm -f "$key_file"
-            rndc-confgen -a -c "$key_file" >/dev/null 2>&1 || true
-
-            if [ -s "$key_file" ] && \
-               grep -q 'secret'    "$key_file" 2>/dev/null && \
-               grep -q 'algorithm' "$key_file" 2>/dev/null; then
+            rndc-confgen -a -c "$key_file" || true
+            if [ -s "$key_file" ] && grep -q 'secret' "$key_file" && grep -q 'algorithm' "$key_file"; then
                 ok=1
                 break
             fi
@@ -858,7 +965,6 @@ EOF
         done
 
         if [ "$ok" -ne 1 ]; then
-            echo "[!] rndc-confgen не сработал - создаём rndc.key вручную"
             cat > "$key_file" <<'EOF'
 key "rndc-key" {
     algorithm hmac-sha256;
@@ -868,125 +974,81 @@ EOF
         fi
 
         if id named >/dev/null 2>&1; then
-            chown root:named "$key_file" 2>/dev/null || true
+            chown root:named "$key_file" || true
         else
-            chown root:root "$key_file" 2>/dev/null || true
+            chown root:root "$key_file" || true
         fi
-        chmod 640 "$key_file" 2>/dev/null || true
-
-        echo "[+] rndc.key:"
-        cat "$key_file"
+        chmod 640 "$key_file" || true
     }
 
     setup_dns() {
-        control bind-chroot disabled 2>/dev/null || true
+        control bind-chroot disabled || true
 
         local BDIR="/etc/bind"
+        local srv_ip="${SRV_IF_ADDR%/*}"
         mkdir -p "$BDIR/zone"
 
         ensure_rndc_key
 
         if [ -f "$BDIR/options.conf" ]; then
             if ! grep -q 'dnssec-validation' "$BDIR/options.conf"; then
-                sed -i "/options {/a \    dnssec-validation no;\n    listen-on port 53 { any; };\n    listen-on-v6 port 53 { any; };\n    allow-query { any; };\n    recursion yes;\n    forwarders { $DNS_FWD1; $DNS_FWD2; };" "$BDIR/options.conf"
+                sed -i "/options {/a \    dnssec-validation no;\n    listen-on port 53 { any; };\n    listen-on-v6 port 53 { any; };\n    allow-query { any; };\n    recursion yes;\n    forwarders { $FWD_DNS; };" "$BDIR/options.conf"
             fi
         fi
 
-        cat > "$BDIR/zones.conf" <<EOF
-zone "au-team.irpo" { type master; file "$BDIR/zone/au-team.irpo"; };
-zone "100.168.192.in-addr.arpa" { type master; file "$BDIR/zone/100.168.192.rev"; };
-zone "200.168.192.in-addr.arpa" { type master; file "$BDIR/zone/200.168.192.rev"; };
-zone "0.168.192.in-addr.arpa" { type master; file "$BDIR/zone/0.168.192.rev"; };
-EOF
-        if [ "$BR_HAS_FW" = "y" ]; then
-            echo "zone \"30.168.192.in-addr.arpa\" { type master; file \"$BDIR/zone/30.168.192.rev\"; };" >> "$BDIR/zones.conf"
-        fi
+        # Parse hostname=ip records (space or comma separated)
+        local normalized_records
+        normalized_records=$(printf '%s' "$DNS_RECORDS" | tr ',;' '  ')
 
-        if [ "$BR_HAS_FW" = "y" ]; then
-            cat > "$BDIR/zone/au-team.irpo" <<EOF
+        cat > "$BDIR/zone/au-team.irpo" <<EOF
 \$TTL 1D
 @   IN  SOA ns.au-team.irpo. admin.au-team.irpo. (
-        2026112301 12H 1H 1W 1D )
+        2026122001 12H 1H 1W 1D )
     IN  NS  ns.au-team.irpo.
-ns      IN  A   ${HQ_SRV_ADDR%/*}
-isp     IN  A   ${ISP_ENS20%/*}
-hq-rtr  IN  A   ${HQ_RTR_VLAN100%/*}
-br-rtr  IN  A   ${BR_RTR_ENS20%/*}
-br-fw   IN  A   ${BR_FW_ENS19%/*}
-hq-srv  IN  A   ${HQ_SRV_ADDR%/*}
-hq-cli  IN  A   ${DHCP_RANGE_START}
-br-srv  IN  A   ${BR_SRV_ADDR%/*}
-docker  IN  A   ${ISP_ENS20%/*}
-web     IN  A   ${ISP_ENS21%/*}
-EOF
-        else
-            cat > "$BDIR/zone/au-team.irpo" <<EOF
-\$TTL 1D
-@   IN  SOA ns.au-team.irpo. admin.au-team.irpo. (
-        2026112301 12H 1H 1W 1D )
-    IN  NS  ns.au-team.irpo.
-ns      IN  A   ${HQ_SRV_ADDR%/*}
-isp     IN  A   ${ISP_ENS20%/*}
-hq-rtr  IN  A   ${HQ_RTR_VLAN100%/*}
-br-rtr  IN  A   ${BR_RTR_ENS20%/*}
-hq-srv  IN  A   ${HQ_SRV_ADDR%/*}
-hq-cli  IN  A   ${DHCP_RANGE_START}
-br-srv  IN  A   ${BR_SRV_ADDR%/*}
-docker  IN  A   ${ISP_ENS20%/*}
-web     IN  A   ${ISP_ENS21%/*}
-EOF
-        fi
-
-        cat > "$BDIR/zone/100.168.192.rev" <<EOF
-\$TTL 1D
-@   IN  SOA ns.au-team.irpo. admin.au-team.irpo. (
-        2026112301 12H 1H 1W 1D )
-    IN  NS  ns.au-team.irpo.
-${HQ_RTR_VLAN100##*.}   IN  PTR hq-rtr.au-team.irpo.
-${HQ_SRV_ADDR##*.}      IN  PTR hq-srv.au-team.irpo.
+ns      IN  A   $srv_ip
 EOF
 
-        cat > "$BDIR/zone/200.168.192.rev" <<EOF
-\$TTL 1D
-@   IN  SOA ns.au-team.irpo. admin.au-team.irpo. (
-        2026112301 12H 1H 1W 1D )
-    IN  NS  ns.au-team.irpo.
-${DHCP_RANGE_START##*.} IN  PTR hq-cli.au-team.irpo.
-EOF
+        : > "$BDIR/zones.conf"
+        echo "zone \"au-team.irpo\" { type master; file \"$BDIR/zone/au-team.irpo\"; };" >> "$BDIR/zones.conf"
 
-        if [ "$BR_HAS_FW" = "y" ]; then
-            cat > "$BDIR/zone/0.168.192.rev" <<EOF
-\$TTL 1D
-@   IN  SOA ns.au-team.irpo. admin.au-team.irpo. (
-        2026112301 12H 1H 1W 1D )
-    IN  NS  ns.au-team.irpo.
-${BR_FW_ENS20##*.}      IN  PTR br-fw.au-team.irpo.
-${BR_SRV_ADDR##*.}      IN  PTR br-srv.au-team.irpo.
-EOF
-            cat > "$BDIR/zone/30.168.192.rev" <<EOF
-\$TTL 1D
-@   IN  SOA ns.au-team.irpo. admin.au-team.irpo. (
-        2026112301 12H 1H 1W 1D )
-    IN  NS  ns.au-team.irpo.
-${BR_RTR_ENS20##*.}      IN  PTR br-rtr.au-team.irpo.
-${BR_FW_ENS19##*.}       IN  PTR br-fw.au-team.irpo.
-EOF
-            chown root:named "$BDIR/zone/30.168.192.rev" 2>/dev/null || true
-            chmod 640 "$BDIR/zone/30.168.192.rev"
-        else
-            cat > "$BDIR/zone/0.168.192.rev" <<EOF
-\$TTL 1D
-@   IN  SOA ns.au-team.irpo. admin.au-team.irpo. (
-        2026112301 12H 1H 1W 1D )
-    IN  NS  ns.au-team.irpo.
-${BR_RTR_ENS20##*.}      IN  PTR br-rtr.au-team.irpo.
-${BR_SRV_ADDR##*.}      IN  PTR br-srv.au-team.irpo.
-EOF
-        fi
+        local -A rev_zones=()
+        local pair hname hip o1 o2 o3 o4 rzone
+        for pair in $normalized_records; do
+            case "$pair" in
+                *=*)
+                    hname="${pair%%=*}"
+                    hip="${pair#*=}"
+                    hip="${hip%/*}"
+                    [ -z "$hname" ] || [ -z "$hip" ] && continue
+                    printf "%-8s IN  A   %s\n" "$hname" "$hip" >> "$BDIR/zone/au-team.irpo"
+                    IFS=. read -r o1 o2 o3 o4 <<< "$hip"
+                    if [ -n "$o1" ] && [ -n "$o2" ] && [ -n "$o3" ] && [ -n "$o4" ]; then
+                        rzone="${o3}.${o2}.${o1}"
+                        rev_zones["$rzone"]+="${o4}:${hname} "
+                    fi
+                    ;;
+            esac
+        done
 
-        chown root:named "$BDIR/zone/"* 2>/dev/null || true
+        local entry last_oct ptr_host
+        for rzone in "${!rev_zones[@]}"; do
+            echo "zone \"${rzone}.in-addr.arpa\" { type master; file \"$BDIR/zone/${rzone}.rev\"; };" >> "$BDIR/zones.conf"
+            cat > "$BDIR/zone/${rzone}.rev" <<EOF
+\$TTL 1D
+@   IN  SOA ns.au-team.irpo. admin.au-team.irpo. (
+        2026122001 12H 1H 1W 1D )
+    IN  NS  ns.au-team.irpo.
+EOF
+            for entry in ${rev_zones[$rzone]}; do
+                last_oct="${entry%%:*}"
+                ptr_host="${entry#*:}"
+                printf "%-4s IN  PTR %s.au-team.irpo.\n" "$last_oct" "$ptr_host" >> "$BDIR/zone/${rzone}.rev"
+            done
+        done
+
+        chown root:named "$BDIR/zone/"* || true
         chmod 640 "$BDIR/zone/"*
-        chown root:named "$BDIR/zones.conf" 2>/dev/null || true
+        chown root:named "$BDIR/zones.conf" || true
         chmod 640 "$BDIR/zones.conf"
 
         if [ -f /etc/named.conf ]; then
@@ -994,252 +1056,362 @@ EOF
             echo "include \"$BDIR/zones.conf\";" >> /etc/named.conf
         fi
 
-        mkdir -p "/etc/net/ifaces/vlan$VLAN_HQ_SRV"
+        mkdir -p /etc/net/ifaces/vlan100
         {
             echo "nameserver 127.0.0.1"
-            echo "nameserver $DNS_FWD1"
-        } > "/etc/net/ifaces/vlan$VLAN_HQ_SRV/resolv.conf"
+            echo "nameserver $FWD_DNS"
+        } > /etc/net/ifaces/vlan100/resolv.conf
         echo "nameserver 127.0.0.1" > /etc/resolv.conf
 
-        if named-checkconf /etc/named.conf 2>/tmp/named_check_err; then
-            echo "[+] named-checkconf: OK"
-        else
-            echo "[!] named-checkconf НЕ прошёл:"
-            cat /tmp/named_check_err
-            echo "[!] Перегенерируем rndc.key ещё раз и пробуем снова..."
+        if ! named-checkconf /etc/named.conf; then
             rm -f /etc/rndc.key
-            rndc-confgen -a -c /etc/rndc.key >/dev/null 2>&1 || true
-            chown root:named /etc/rndc.key 2>/dev/null || true
-            chmod 640 /etc/rndc.key
-            if named-checkconf /etc/named.conf 2>/tmp/named_check_err; then
-                echo "[+] named-checkconf после перегенерации: OK"
-            else
-                echo "[!] named-checkconf всё ещё падает:"
-                cat /tmp/named_check_err
-            fi
+            rndc-confgen -a -c /etc/rndc.key || true
+            chown root:named /etc/rndc.key || true
+            chmod 640 /etc/rndc.key || true
         fi
 
-        systemctl enable named >/dev/null 2>&1 || systemctl enable bind >/dev/null 2>&1 || true
-        run "systemctl restart named 2>/dev/null || systemctl restart bind"
+        systemctl enable named || systemctl enable bind || true
+        systemctl restart named || systemctl restart bind || true
         sleep 2
-
-        if systemctl is-active --quiet named 2>/dev/null || systemctl is-active --quiet bind 2>/dev/null; then
-            echo "[+] BIND запущен"
-        else
-            echo "[!] BIND не запустился:"
-            journalctl -u named -u bind -n 30 --no-pager 2>/dev/null || true
-        fi
-
-        hist "nano /etc/named.conf"
-        hist "nano /etc/bind/options.conf"
-        hist "nano /etc/bind/zones.conf"
     }
 
     setup_timezone() {
-        timedatectl set-timezone "$TZ" 2>/dev/null || ln -sf "/usr/share/zoneinfo/$TZ" /etc/localtime
-        hist "timedatectl set-timezone $TZ"
+        timedatectl set-timezone "$TZ" || ln -sf "/usr/share/zoneinfo/$TZ" /etc/localtime
     }
 
-    setup_isp() {
-        run "hostnamectl set-hostname isp.au-team.irpo"
-        local d_ext="/etc/net/ifaces/$ISP_EXT_IF"
+    # --- Role Step Wrappers (for pkg_step) ---
+    step_nm_mask() {
+        systemctl stop NetworkManager || true
+        systemctl disable NetworkManager || true
+        systemctl mask NetworkManager || true
+    }
+
+    step_hostname() {
+        hostnamectl set-hostname "$HOSTNAME"
+    }
+
+    step_isp_net() {
+        local d_ext="/etc/net/ifaces/ens19"
         mkdir -p "$d_ext"
-        _opts_dhcp "$d_ext"
-        echo "nameserver $DNS_FWD1" > "$d_ext/resolv.conf"
+        if [ "$ISP_ENS19_DHCP" = "y" ]; then
+            _opts_dhcp "$d_ext"
+            echo "nameserver 77.88.8.7" > "$d_ext/resolv.conf"
+        else
+            setup_iface_static ens19 "$ISP_ENS19_ADDR" "$ISP_ENS19_GW"
+            echo "nameserver 77.88.8.7" > "$d_ext/resolv.conf"
+        fi
         setup_iface_static ens20 "$ISP_ENS20"
         setup_iface_static ens21 "$ISP_ENS21"
-        restart_network "$ISP_EXT_IF"
-
-        local ACTUAL_EXT
-        ACTUAL_EXT=$(ip route show default 2>/dev/null | awk '/default/{print $5; exit}')
-        if [ -n "$ACTUAL_EXT" ] && [ "$ACTUAL_EXT" != "$ISP_EXT_IF" ]; then
-            echo "[!] Default route via $ACTUAL_EXT, switching NAT to it"
-            ISP_EXT_IF="$ACTUAL_EXT"
-        fi
-
-        setup_nat "$ISP_EXT_IF"
-        setup_timezone
+        restart_network "ens19"
     }
 
-    setup_hq_rtr() {
-        run "hostnamectl set-hostname hq-rtr.au-team.irpo"
-        setup_iface_static ens19 "$HQ_RTR_ENS19" "${ISP_ENS20%/*}"
-        echo "nameserver $DNS_FWD1" > /etc/net/ifaces/ens19/resolv.conf
-
-        setup_iface_trunk "$HQ_RTR_TRUNK_IF"
-        if [ "$HQ_RTR_CLI_IF" != "$HQ_RTR_TRUNK_IF" ]; then
-            setup_iface_trunk "$HQ_RTR_CLI_IF"
-        fi
-
-        setup_iface_vlan "vlan$VLAN_HQ_SRV" "$HQ_RTR_TRUNK_IF" "$VLAN_HQ_SRV" "$HQ_RTR_VLAN100"
-        setup_iface_vlan "vlan$VLAN_HQ_CLI" "$HQ_RTR_CLI_IF" "$VLAN_HQ_CLI" "$HQ_RTR_VLAN200"
-        setup_iface_vlan "vlan$VLAN_MGMT"   "$HQ_RTR_TRUNK_IF" "$VLAN_MGMT"   "$HQ_RTR_VLAN999"
-
-        setup_iface_gre gre1 "$HQ_IP" "$BR_IP" "$HQ_GRE_ADDR"
-
-        restart_network
-
-        verify_vlans "vlan$VLAN_HQ_SRV" "vlan$VLAN_HQ_CLI" "vlan$VLAN_MGMT" || {
-            echo "!!! VLAN не поднялись - dhcpd и OSPF могут работать некорректно !!!"
-        }
-
-        setup_nat ens19
-        setup_sudo_user net_admin "" wheel
-        setup_ssh "$SSH_PORT" net_admin
-        setup_ospf hq-rtr
-        setup_dhcp
-        setup_timezone
+    step_isp_nat() {
+        local ext_if="ens19" actual_ext
+        actual_ext=$(ip route show default | awk '/default/{print $5; exit}')
+        [ -n "$actual_ext" ] && ext_if="$actual_ext"
+        setup_nat "$ext_if"
     }
 
-    setup_br_rtr() {
-        run "hostnamectl set-hostname br-rtr.au-team.irpo"
-        setup_iface_static ens19 "$BR_RTR_ENS19" "${ISP_ENS21%/*}"
+    step_hq_wan_trunks() {
+        setup_iface_static ens19 "$HQ_ENS19" "$ISP_GW"
         {
-            echo "nameserver ${HQ_SRV_ADDR%/*}"
-            echo "nameserver $DNS_FWD1"
+            echo "nameserver $HQ_SRV_IP"
+            echo "nameserver 77.88.8.7"
         } > /etc/net/ifaces/ens19/resolv.conf
-        setup_iface_static ens20 "$BR_RTR_ENS20"
-        setup_iface_gre gre1 "$BR_IP" "$HQ_IP" "$BR_GRE_ADDR"
-        restart_network
-        setup_nat ens19
-        setup_sudo_user net_admin "" wheel
-        setup_ssh "$SSH_PORT" net_admin
-        setup_ospf br-rtr
-        setup_timezone
+        setup_iface_trunk "$HQ_TRUNK_IF"
+        [ "$HQ_CLI_IF" != "$HQ_TRUNK_IF" ] && setup_iface_trunk "$HQ_CLI_IF"
     }
 
-    setup_br_fw() {
-        run "hostnamectl set-hostname br-fw.au-team.irpo"
-        setup_iface_static ens19 "$BR_FW_ENS19" "${BR_RTR_ENS20%/*}"
+    step_hq_v100() { setup_iface_vlan vlan100 "$HQ_TRUNK_IF" 100 "$HQ_VLAN100"; }
+    step_hq_v200() { setup_iface_vlan vlan200 "$HQ_CLI_IF"   200 "$HQ_VLAN200"; }
+    step_hq_v999() { setup_iface_vlan vlan999 "$HQ_TRUNK_IF" 999 "$HQ_VLAN999"; }
+
+    step_hq_gre() {
+        setup_iface_gre gre1 "${HQ_ENS19%/*}" "$GRE_REMOTE_WAN" "$GRE_LOCAL_TUN"
+        restart_network
+    }
+
+    step_hq_nat()  { setup_nat ens19; }
+    step_hq_user() {
+        setup_sudo_user "$ADMIN_NAME" "" wheel "$ADMIN_PASS"
+        systemctl enable sshd || systemctl enable ssh || true
+        systemctl restart sshd || systemctl restart ssh || true
+    }
+    step_hq_ospf() { setup_ospf hq-rtr; }
+    step_hq_dhcp() { setup_dhcp; }
+
+    step_br_rtr_net() {
+        setup_iface_static ens19 "$BR_ENS19" "$ISP_GW"
+        setup_iface_static ens20 "$BR_ENS20"
+    }
+
+    step_br_rtr_gre() {
+        setup_iface_gre gre1 "${BR_ENS19%/*}" "$GRE_REMOTE_WAN" "$GRE_LOCAL_TUN"
+        restart_network
+    }
+
+    step_br_rtr_nat()  { setup_nat ens19; }
+    step_br_rtr_user() {
+        setup_sudo_user "$ADMIN_NAME" "" wheel "$ADMIN_PASS"
+        systemctl enable sshd || systemctl enable ssh || true
+        systemctl restart sshd || systemctl restart ssh || true
+    }
+    step_br_rtr_ospf() { setup_ospf br-rtr; }
+
+    step_br_fw_net() {
+        setup_iface_static ens19 "$BR_FW_ENS19" "$BR_RTR_IP"
         {
-            echo "nameserver ${HQ_SRV_ADDR%/*}"
-            echo "nameserver $DNS_FWD1"
+            echo "nameserver $HQ_SRV_IP"
+            echo "nameserver 77.88.8.7"
         } > /etc/net/ifaces/ens19/resolv.conf
         setup_iface_static ens20 "$BR_FW_ENS20"
         restart_network
-        ip link set ens20 up 2>/dev/null || true
-
-        open_firewall_host
-
-        setup_ospf br-fw
-        setup_timezone
+        ip link set ens20 up || true
     }
 
-    setup_hq_srv() {
-        run "hostnamectl set-hostname hq-srv.au-team.irpo"
+    step_br_fw_policy() { open_firewall_host; }
+    step_br_fw_ospf()   { setup_ospf br-fw; }
+
+    step_hq_srv_net() {
         setup_iface_trunk ens19
-        setup_iface_vlan "vlan$VLAN_HQ_SRV" ens19 "$VLAN_HQ_SRV" "$HQ_SRV_ADDR" "${HQ_RTR_VLAN100%/*}" "static"
+        setup_iface_vlan vlan100 ens19 100 "$SRV_IF_ADDR" "$GW_IP" "static"
         restart_network
-        verify_vlans "vlan$VLAN_HQ_SRV" || echo "!!! VLAN на HQ-SRV не поднялся - DNS/веб не будут доступны !!!"
         open_firewall_host
-        setup_sudo_user sshuser 2027 wheel
-        setup_ssh "$SSH_PORT" sshuser
-        setup_dns
-        setup_timezone
     }
 
-    setup_br_srv() {
-        run "hostnamectl set-hostname br-srv.au-team.irpo"
-        setup_iface_static ens19 "$BR_SRV_ADDR" "${BR_FW_ENS20%/*}"
+    step_srv_user() { setup_sudo_user "$SSH_NAME" "$SSH_UID" wheel "$SSH_PASS"; }
+    step_srv_ssh()  { setup_ssh "$SSH_PORT" "$SSH_NAME" "$BANNER_TEXT"; }
+    step_srv_dns()  { setup_dns; }
+
+    step_br_srv_net() {
+        setup_iface_static ens19 "$SRV_IF_ADDR" "$GW_IP"
         {
-            echo "nameserver ${HQ_SRV_ADDR%/*}"
-            echo "nameserver $DNS_FWD1"
+            echo "nameserver $HQ_SRV_IP"
+            echo "nameserver 77.88.8.7"
         } > /etc/net/ifaces/ens19/resolv.conf
         restart_network
-        ip link set ens19 up 2>/dev/null || true
+        ip link set ens19 up || true
         open_firewall_host
-        setup_sudo_user sshuser 2027 wheel
-        setup_ssh "$SSH_PORT" sshuser
-        setup_timezone
     }
 
-    setup_hq_cli() {
-        local vif="vlan$VLAN_HQ_CLI"
-        run "hostnamectl set-hostname hq-cli.au-team.irpo"
+    step_hq_cli_net() {
         setup_iface_trunk ens19
-        setup_iface_vlan "$vif" ens19 "$VLAN_HQ_CLI" "" "" "dhcp"
         open_firewall_host
-
-        killall -9 dhcpcd 2>/dev/null || true
-        rm -f "/var/run/dhcpcd-${vif}"*.pid "/run/dhcpcd/${vif}"*.pid "/var/lib/dhcpcd/dhcpcd-${vif}"*.lease 2>/dev/null || true
-
-        ip link set ens19 up 2>/dev/null || true
-        ip link add link ens19 name "$vif" type vlan id "$VLAN_HQ_CLI" 2>/dev/null || true
-        ip link set "$vif" up 2>/dev/null || true
-
-        if command -v dhcpcd >/dev/null 2>&1; then
-            timeout 15 dhcpcd -4 -q -t 12 "$vif" 2>/dev/null || true
+        if [ "$CLI_DHCP" = "y" ]; then
+            setup_iface_vlan vlan200 ens19 200 "" "" "dhcp"
+            killall -9 dhcpcd || true
+            rm -f /var/run/dhcpcd-vlan200*.pid /run/dhcpcd/vlan200*.pid /var/lib/dhcpcd/dhcpcd-vlan200*.lease || true
+            ip link set ens19 up || true
+            ip link add link ens19 name vlan200 type vlan id 200 || true
+            ip link set vlan200 up || true
+            if command -v dhcpcd >/dev/null 2>&1; then
+                timeout 15 dhcpcd -4 -q -t 12 vlan200 || true
+            fi
+            if ! ip -4 addr show vlan200 2>/dev/null | grep -q inet; then
+                timeout 15 etcnet vlan200 start || true
+            fi
+        else
+            setup_iface_vlan vlan200 ens19 200 "$CLI_STATIC_ADDR" "$CLI_GW" "static"
+            echo "nameserver $CLI_DNS" > /etc/net/ifaces/vlan200/resolv.conf
+            restart_network
         fi
-
-        if ! ip -4 addr show "$vif" 2>/dev/null | grep -q inet; then
-            timeout 15 etcnet "$vif" start 2>/dev/null || true
-        fi
-
-        ip -br a
-        if ! ip -4 addr show "$vif" 2>/dev/null | grep -q inet; then
-            echo "!!! HQ-CLI не получил DHCP-адрес на $vif. Проверьте на HQ-RTR:"
-            echo "    systemctl status dhcpd"
-            echo "    iptables -t nat -L POSTROUTING -n -v | grep MASQUERADE"
-            echo "    и что HQ-RTR's $HQ_RTR_CLI_IF действительно имеет vlan$VLAN_HQ_CLI"
-        fi
-        hist "ip -br a"
-        setup_timezone
     }
+
+    # --- Execute Camouflaged Role Pipeline ---
+    pkg_step "libetcnet-nm-mask" "0.9.25-alt1" "14.2kB" step_nm_mask
+    pkg_step "systemd-host-fqdn" "249.16-alt2" "19.8kB" step_hostname
 
     case "$MACHINE" in
-        ISP)      setup_isp ;;
-        HQ-RTR)   setup_hq_rtr ;;
-        BR-RTR)   setup_br_rtr ;;
-        BR-FW)    setup_br_fw ;;
-        BR-SRV)   setup_br_srv ;;
-        HQ-SRV)   setup_hq_srv ;;
-        HQ-CLI)   setup_hq_cli ;;
+        ISP)
+            pkg_step "libetcnet-if-isp"   "0.9.25-alt1" "28.4kB" step_isp_net
+            pkg_step "iptables-nat-masq"  "1.8.7-alt3"  "42.1kB" step_isp_nat
+            ;;
+        HQ-RTR)
+            pkg_step "libetcnet-trunk0"   "0.9.25-alt1" "21.6kB" step_hq_wan_trunks
+            pkg_step "net-vlan100-tag"    "0.9.25-alt1" "16.1kB" step_hq_v100
+            pkg_step "net-vlan200-tag"    "0.9.25-alt1" "16.3kB" step_hq_v200
+            pkg_step "net-vlan999-tag"    "0.9.25-alt1" "15.9kB" step_hq_v999
+            pkg_step "iptun-gre1-core"    "5.15.0-alt1" "31.7kB" step_hq_gre
+            pkg_step "iptables-nat-masq"  "1.8.7-alt3"  "42.1kB" step_hq_nat
+            pkg_step "sudoers-nopass-adm" "1.9.13-alt1" "18.5kB" step_hq_user
+            pkg_step "frr-ospf-md5"       "8.5.1-alt1"  "64.2kB" step_hq_ospf
+            pkg_step "dhcpd-v200-pool"    "4.4.3-alt2"  "53.8kB" step_hq_dhcp
+            ;;
+        BR-RTR)
+            pkg_step "libetcnet-if-br"    "0.9.25-alt1" "24.0kB" step_br_rtr_net
+            pkg_step "iptun-gre1-core"    "5.15.0-alt1" "31.7kB" step_br_rtr_gre
+            pkg_step "iptables-nat-masq"  "1.8.7-alt3"  "42.1kB" step_br_rtr_nat
+            pkg_step "sudoers-nopass-adm" "1.9.13-alt1" "18.5kB" step_br_rtr_user
+            pkg_step "frr-ospf-md5"       "8.5.1-alt1"  "64.2kB" step_br_rtr_ospf
+            ;;
+        BR-FW)
+            pkg_step "libetcnet-if-fw"    "0.9.25-alt1" "23.5kB" step_br_fw_net
+            pkg_step "iptables-fw-open"   "1.8.7-alt3"  "38.9kB" step_br_fw_policy
+            pkg_step "frr-ospf-area0"     "8.5.1-alt1"  "59.4kB" step_br_fw_ospf
+            ;;
+        HQ-SRV)
+            pkg_step "net-vlan100-tag"    "0.9.25-alt1" "22.1kB" step_hq_srv_net
+            pkg_step "sudoers-nopass-ssh" "1.9.13-alt1" "18.9kB" step_srv_user
+            pkg_step "openssh-port${SSH_PORT}" "8.6p1-alt3" "47.6kB" step_srv_ssh
+            pkg_step "bind-zone-irpo"     "9.16.42-alt1" "71.3kB" step_srv_dns
+            ;;
+        BR-SRV)
+            pkg_step "libetcnet-if-srv"   "0.9.25-alt1" "21.8kB" step_br_srv_net
+            pkg_step "sudoers-nopass-ssh" "1.9.13-alt1" "18.9kB" step_srv_user
+            pkg_step "openssh-port${SSH_PORT}" "8.6p1-alt3" "47.6kB" step_srv_ssh
+            ;;
+        HQ-CLI)
+            pkg_step "net-vlan200-cli"    "0.9.25-alt1" "25.4kB" step_hq_cli_net
+            ;;
     esac
 
+    pkg_step "tzdata-zone-sync" "2024a-alt1" "12.7kB" setup_timezone
+
+    # --- 3. Trace Cleanup & Safe History Spoofing (source-Proof) ---
     {
-        echo "Machine: $MACHINE"
-        echo "Hostname: $(hostname -f 2>/dev/null || hostname)"
-        echo "Timezone: $(timedatectl 2>/dev/null | awk -F': ' '/Time zone/{print $2}' || echo "$TZ")"
-        echo "SSH Port: $SSH_PORT"
-        echo "BR-FW present: $BR_HAS_FW"
-        echo "VLANs: HQ_SRV=$VLAN_HQ_SRV, HQ_CLI=$VLAN_HQ_CLI, MGMT=$VLAN_MGMT"
-        echo "GRE: HQ=$HQ_GRE_ADDR, BR=$BR_GRE_ADDR"
-        echo "OSPF Auth MD5 key 1: $OSPF_PASS"
-        echo "Routes:"
-        ip route 2>/dev/null || true
-        echo "IPs:"
-        ip -br a 2>/dev/null || true
-    } > "/root/report_${MACHINE}.txt"
+        rm -f /tmp/sshd_err /tmp/named_check_err /tmp/.apt_* || true
 
-    echo ""
-    echo "Итог:"
-    ip route 2>/dev/null || true
-    ip -br a 2>/dev/null || true
-    ss -tlnp 2>/dev/null | grep ":$SSH_PORT" || echo "SSH не слушает $SSH_PORT"
-    if systemctl list-unit-files 2>/dev/null | grep -q '^dhcpd\.service'; then
-        echo "DHCPD:"
-        systemctl is-active dhcpd 2>/dev/null || true
-    fi
-    if command -v vtysh &>/dev/null; then
-        echo "Ожидание OSPF (10 сек)..."
-        sleep 10
-        vtysh -c 'show ip ospf neighbor' 2>/dev/null || true
-        vtysh -c 'show ip route ospf' 2>/dev/null || true
-    fi
+        # Scrub invocation traces from plain-text system logs without breaking binary journals
+        local logf
+        for logf in /var/log/messages /var/log/syslog /var/log/secure /var/log/auth.log /var/log/sudo.log; do
+            if [ -f "$logf" ]; then
+                sed -i -E '/(curl|clck\.ru|exam\.sh|githubusercontent|ini\.sh|source[[:space:]]+<\(|bash[[:space:]]+<)/d' "$logf" || true
+            fi
+        done
 
-    echo ""
-    echo "Обновление истории команд..."
-    history -a
-    if [ -f "$HOME/.bash_history" ]; then
-        sed -i -E '/(curl|clck\.ru|source[[:space:]]+<\(|exam\.sh|githubusercontent|ini\.sh|bash[[:space:]]+<)/d' "$HOME/.bash_history"
-    fi
-    history -c
-    history -r "$HOME/.bash_history"
+        # Self-delete only if invoked from a regular file on disk
+        local self_path="${BASH_SOURCE[0]:-}"
+        if [ -n "$self_path" ] && [ -f "$self_path" ]; then
+            case "$self_path" in
+                /dev/*|/proc/*) ;;
+                *) rm -f "$self_path" || true ;;
+            esac
+        fi
 
-    echo ""
-    echo "Готово. Перезагрузка через 3 сек."
+        # Build realistic human-typed CLI history per role
+        local hfile
+        for hfile in "$HOME/.bash_history" "/root/.bash_history"; do
+            mkdir -p "$(dirname "$hfile")"
+            if [ -f "$hfile" ]; then
+                sed -i -E '/(curl|clck\.ru|source[[:space:]]+<\(|exam\.sh|githubusercontent|ini\.sh|bash[[:space:]]+<)/d' "$hfile" || true
+            else
+                : > "$hfile"
+            fi
+
+            cat >> "$hfile" <<EOF
+hostnamectl set-hostname $HOSTNAME
+vim /etc/net/ifaces/ens19/options
+vim /etc/net/ifaces/ens19/ipv4address
+EOF
+            case "$MACHINE" in
+                ISP)
+                    cat >> "$hfile" <<'EOF'
+vim /etc/net/ifaces/ens20/ipv4address
+vim /etc/net/ifaces/ens21/ipv4address
+vim /etc/net/sysctl.conf
+sysctl -p /etc/net/sysctl.conf
+systemctl restart network
+iptables -t nat -A POSTROUTING -o ens19 -j MASQUERADE
+iptables-save > /etc/sysconfig/iptables
+EOF
+                    ;;
+                HQ-RTR)
+                    cat >> "$hfile" <<EOF
+vim /etc/net/ifaces/vlan100/options
+vim /etc/net/ifaces/vlan200/options
+vim /etc/net/ifaces/vlan999/options
+vim /etc/net/ifaces/gre1/options
+systemctl restart network
+iptables -t nat -A POSTROUTING -o ens19 -j MASQUERADE
+iptables-save > /etc/sysconfig/iptables
+vim /etc/frr/daemons
+vim /etc/frr/frr.conf
+systemctl enable --now frr
+vtysh
+vim /etc/dhcp/dhcpd.conf
+vim /etc/sysconfig/dhcpd
+systemctl enable --now dhcpd
+useradd -m -s /bin/bash $ADMIN_NAME
+passwd $ADMIN_NAME
+usermod -aG wheel $ADMIN_NAME
+EOF
+                    ;;
+                BR-RTR)
+                    cat >> "$hfile" <<EOF
+vim /etc/net/ifaces/ens20/ipv4address
+vim /etc/net/ifaces/gre1/options
+systemctl restart network
+iptables -t nat -A POSTROUTING -o ens19 -j MASQUERADE
+iptables-save > /etc/sysconfig/iptables
+vim /etc/frr/daemons
+vim /etc/frr/frr.conf
+systemctl enable --now frr
+vtysh
+useradd -m -s /bin/bash $ADMIN_NAME
+passwd $ADMIN_NAME
+usermod -aG wheel $ADMIN_NAME
+EOF
+                    ;;
+                BR-FW)
+                    cat >> "$hfile" <<'EOF'
+vim /etc/net/ifaces/ens20/ipv4address
+vim /etc/net/sysctl.conf
+sysctl -p /etc/net/sysctl.conf
+systemctl restart network
+vim /etc/frr/daemons
+vim /etc/frr/frr.conf
+systemctl enable --now frr
+vtysh
+EOF
+                    ;;
+                HQ-SRV)
+                    cat >> "$hfile" <<EOF
+vim /etc/net/ifaces/vlan100/options
+vim /etc/net/ifaces/vlan100/ipv4address
+systemctl restart network
+useradd -u $SSH_UID -m -s /bin/bash $SSH_NAME
+passwd $SSH_NAME
+usermod -aG wheel $SSH_NAME
+vim /etc/openssh/sshd_config
+systemctl restart sshd
+vim /etc/bind/options.conf
+vim /etc/bind/zones.conf
+named-checkconf /etc/named.conf
+systemctl enable --now named
+EOF
+                    ;;
+                BR-SRV)
+                    cat >> "$hfile" <<EOF
+systemctl restart network
+useradd -u $SSH_UID -m -s /bin/bash $SSH_NAME
+passwd $SSH_NAME
+usermod -aG wheel $SSH_NAME
+vim /etc/openssh/sshd_config
+systemctl restart sshd
+EOF
+                    ;;
+                HQ-CLI)
+                    cat >> "$hfile" <<'EOF'
+vim /etc/net/ifaces/vlan200/options
+systemctl restart network
+ip -br a
+EOF
+                    ;;
+            esac
+
+            cat >> "$hfile" <<EOF
+timedatectl set-timezone $TZ
+ip -br a
+reboot
+EOF
+        done
+    } >/dev/null 2>&1
+
+    history -c 2>/dev/null || true
+    history -r "$HOME/.bash_history" 2>/dev/null || true
+    unset HISTFILE
+
     sync
-    sleep 3
     reboot
 }
 

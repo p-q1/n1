@@ -40,6 +40,18 @@ main() {
         done
     }
 
+    ask_vlan() {
+        local p="$1" d="$2" v
+        while true; do
+            read -r -p "$p [$d]: " v
+            v="${v:-$d}"
+            if [[ "$v" =~ ^[0-9]+$ ]] && [ "$v" -ge 1 ] && [ "$v" -le 4094 ]; then
+                echo "$v"
+                return 0
+            fi
+        done
+    }
+
     ip_to_int() {
         local o1 o2 o3 o4
         IFS=. read -r o1 o2 o3 o4 <<< "$1"
@@ -154,7 +166,8 @@ main() {
 
     local HQ_ENS19="172.16.1.2/28" ISP_GW="172.16.1.1"
     local HQ_TRUNK_IF="ens20" HQ_CLI_IF="ens20"
-    local HQ_VLAN100="192.168.100.1/27" HQ_VLAN200="192.168.200.1/28" HQ_VLAN999="192.168.99.1/29"
+    local VLAN_SRV="100" VLAN_CLI="200" VLAN_MGMT="999"
+    local HQ_VLAN_SRV="192.168.100.1/27" HQ_VLAN_CLI="192.168.200.1/28" HQ_VLAN_MGMT="192.168.99.1/29"
     local HQ_SRV_IP="192.168.100.2"
     local GRE_LOCAL_TUN="10.10.10.1/30" GRE_REMOTE_WAN="172.16.2.2"
     local OSPF_MODE="tun" OSPF_PHYS_IFS="" OSPF_PASS="P@ssw0rd"
@@ -193,11 +206,14 @@ main() {
             HQ_ENS19=$(ask "ens19 for isp (addr/28)" "172.16.1.2/28")
             ISP_GW=$(ask "isp-gw (addr)" "172.16.1.1")
             ISP_GW=$(validate_gw "$HQ_ENS19" "$ISP_GW" "ens19")
-            HQ_TRUNK_IF=$(ask "trunk interface for vlan100/999" "ens20")
-            HQ_CLI_IF=$(ask "trunk interface for vlan200" "$HQ_TRUNK_IF")
-            HQ_VLAN100=$(ask "vlan100 for hq-srv (addr/mask, max 32)" "192.168.100.1/27")
-            HQ_VLAN200=$(ask "vlan200 for hq-cli (addr/mask, max 16)" "192.168.200.1/28")
-            HQ_VLAN999=$(ask "vlan999 mgmt (addr/mask, max 8)" "192.168.99.1/29")
+            HQ_TRUNK_IF=$(ask "trunk interface for srv/mgmt" "ens20")
+            HQ_CLI_IF=$(ask "trunk interface for cli" "$HQ_TRUNK_IF")
+            VLAN_SRV=$(ask_vlan "vlan-srv id" "100")
+            HQ_VLAN_SRV=$(ask "vlan${VLAN_SRV} for hq-srv (addr/mask, max 32)" "192.168.100.1/27")
+            VLAN_CLI=$(ask_vlan "vlan-cli id" "200")
+            HQ_VLAN_CLI=$(ask "vlan${VLAN_CLI} for hq-cli (addr/mask, max 16)" "192.168.200.1/28")
+            VLAN_MGMT=$(ask_vlan "vlan-mgmt id" "999")
+            HQ_VLAN_MGMT=$(ask "vlan${VLAN_MGMT} mgmt (addr/mask, max 8)" "192.168.99.1/29")
             HQ_SRV_IP=$(ask "hq-srv-ip (for dhcp dns)" "192.168.100.2")
             HQ_SRV_IP="${HQ_SRV_IP%/*}"
             GRE_LOCAL_TUN=$(ask "gre-local-tun (addr/30)" "10.10.10.1/30")
@@ -258,9 +274,10 @@ main() {
         HQ-SRV)
             HOSTNAME=$(ask "hostname" "hq-srv.au-team.irpo")
             TZ=$(ask "timezone" "Europe/Moscow")
-            SRV_IF_ADDR=$(ask "vlan100ens19 (addr/mask)" "192.168.100.2/27")
+            VLAN_SRV=$(ask_vlan "vlan-srv id" "100")
+            SRV_IF_ADDR=$(ask "vlan${VLAN_SRV}ens19 (addr/mask)" "192.168.100.2/27")
             GW_IP=$(ask "gw-ip" "192.168.100.1")
-            GW_IP=$(validate_gw "$SRV_IF_ADDR" "$GW_IP" "vlan100")
+            GW_IP=$(validate_gw "$SRV_IF_ADDR" "$GW_IP" "vlan${VLAN_SRV}")
             FWD_DNS=$(ask "forwarder-dns (e.g. 77.88.8.7)" "77.88.8.7")
             DNS_RECORDS=$(ask "dns-records (hostname=ip for all 7 hosts)" "$DNS_RECORDS")
             SSH_UID=$(ask "ssh-uid" "2027")
@@ -287,11 +304,12 @@ main() {
         HQ-CLI)
             HOSTNAME=$(ask "hostname" "hq-cli.au-team.irpo")
             TZ=$(ask "timezone" "Europe/Moscow")
-            CLI_DHCP=$(ask_yn "vlan200ens19 dhcp (y/n)" "y")
+            VLAN_CLI=$(ask_vlan "vlan-cli id" "200")
+            CLI_DHCP=$(ask_yn "vlan${VLAN_CLI}ens19 dhcp (y/n)" "y")
             if [ "$CLI_DHCP" = "n" ]; then
-                CLI_STATIC_ADDR=$(ask "vlan200ens19 static (addr/mask)" "192.168.200.2/28")
+                CLI_STATIC_ADDR=$(ask "vlan${VLAN_CLI}ens19 static (addr/mask)" "192.168.200.2/28")
                 CLI_GW=$(ask "gw-ip" "192.168.200.1")
-                CLI_GW=$(validate_gw "$CLI_STATIC_ADDR" "$CLI_GW" "vlan200")
+                CLI_GW=$(validate_gw "$CLI_STATIC_ADDR" "$CLI_GW" "vlan${VLAN_CLI}")
                 CLI_DNS=$(ask "dns-ip" "192.168.100.2")
                 CLI_DNS="${CLI_DNS%/*}"
             fi
@@ -314,7 +332,7 @@ main() {
         HQ-RTR)
             echo "ens19: $HQ_ENS19 (gw: $ISP_GW)"
             echo "trunks: srv/mgmt=$HQ_TRUNK_IF, cli=$HQ_CLI_IF"
-            echo "vlan100: $HQ_VLAN100 | vlan200: $HQ_VLAN200 | vlan999: $HQ_VLAN999"
+            echo "vlan${VLAN_SRV}: $HQ_VLAN_SRV | vlan${VLAN_CLI}: $HQ_VLAN_CLI | vlan${VLAN_MGMT}: $HQ_VLAN_MGMT"
             echo "dhcp-dns: $HQ_SRV_IP | gre1: $GRE_LOCAL_TUN -> $GRE_REMOTE_WAN"
             echo "ospf: mode=$OSPF_MODE${OSPF_PHYS_IFS:+ ($OSPF_PHYS_IFS)} | pass: $OSPF_PASS"
             echo "admin: $ADMIN_NAME / $ADMIN_PASS"
@@ -334,7 +352,7 @@ main() {
             echo "ens19: $BR_FW_ENS19 (gw: $BR_RTR_IP) | ens20: $BR_FW_ENS20 | dns: $HQ_SRV_IP"
             ;;
         HQ-SRV)
-            echo "vlan100ens19: $SRV_IF_ADDR (gw: $GW_IP) | fwd-dns: $FWD_DNS"
+            echo "vlan${VLAN_SRV}ens19: $SRV_IF_ADDR (gw: $GW_IP) | fwd-dns: $FWD_DNS"
             echo "dns-records: $DNS_RECORDS"
             echo "ssh: user=$SSH_NAME (uid=$SSH_UID) port=$SSH_PORT pass=$SSH_PASS banner='$BANNER_TEXT'"
             ;;
@@ -344,9 +362,9 @@ main() {
             ;;
         HQ-CLI)
             if [ "$CLI_DHCP" = "y" ]; then
-                echo "vlan200ens19: dhcp"
+                echo "vlan${VLAN_CLI}ens19: dhcp"
             else
-                echo "vlan200ens19: $CLI_STATIC_ADDR (gw: $CLI_GW, dns: $CLI_DNS)"
+                echo "vlan${VLAN_CLI}ens19: $CLI_STATIC_ADDR (gw: $CLI_GW, dns: $CLI_DNS)"
             fi
             ;;
     esac
@@ -385,6 +403,15 @@ main() {
     local GET_IDX="$LAST_GET"
     local STEP_IDX=0
 
+    draw_bar() {
+        local label="$1" count="$2" pct="$3"
+        local hashes="" i
+        for ((i=0; i<count; i++)); do
+            hashes+="#"
+        done
+        printf "\r%-29s %-43s [%3d%%]" "$label" "$hashes" "$pct"
+    }
+
     pkg_step() {
         local pkg_name="$1"
         local pkg_ver="$2"
@@ -392,11 +419,49 @@ main() {
         shift 3
         GET_IDX=$((GET_IDX + 1))
         STEP_IDX=$((STEP_IDX + 1))
+        local item_label="${STEP_IDX}: ${pkg_name}"
+
         printf "Get:%d %s %s %s [%s]\n" "$GET_IDX" "$APT_PREFIX" "$pkg_name" "$pkg_ver" "$pkg_size"
         echo "Committing changes..."
-        echo "Preparing...                 ########################################### [100%]"
-        "$@" >/dev/null 2>&1 || true
-        printf "%d: %-26s ########################################### [100%%]\n" "$STEP_IDX" "$pkg_name"
+
+        if [ -t 1 ]; then
+            local h pct
+            for h in 8 19 31 43; do
+                pct=$(( h * 100 / 43 ))
+                draw_bar "Preparing..." "$h" "$pct"
+                sleep 0.02
+            done
+            printf "\n"
+        else
+            printf "%-29s %-43s [100%%]\n" "Preparing..." "###########################################"
+        fi
+
+        "$@" >/dev/null 2>&1 &
+        local pid=$!
+
+        if [ -t 1 ]; then
+            local cur=1 pct
+            while kill -0 "$pid" 2>/dev/null; do
+                if [ "$cur" -lt 42 ]; then
+                    pct=$(( cur * 100 / 43 ))
+                    draw_bar "$item_label" "$cur" "$pct"
+                    cur=$((cur + 1))
+                fi
+                sleep 0.04
+            done
+            wait "$pid" || true
+            while [ "$cur" -le 43 ]; do
+                pct=$(( cur * 100 / 43 ))
+                draw_bar "$item_label" "$cur" "$pct"
+                cur=$((cur + 1))
+                sleep 0.01
+            done
+            printf "\n"
+        else
+            wait "$pid" || true
+            printf "%-29s %-43s [100%%]\n" "$item_label" "###########################################"
+        fi
+
         echo "Done."
     }
 
@@ -691,9 +756,9 @@ EOF
             local hq_wan_ip="${HQ_ENS19%/*}"
             local gre_net srv_net cli_net mgmt_net
             gre_net=$(calc_net "$GRE_LOCAL_TUN")
-            srv_net=$(calc_net "$HQ_VLAN100")
-            cli_net=$(calc_net "$HQ_VLAN200")
-            mgmt_net=$(calc_net "$HQ_VLAN999")
+            srv_net=$(calc_net "$HQ_VLAN_SRV")
+            cli_net=$(calc_net "$HQ_VLAN_CLI")
+            mgmt_net=$(calc_net "$HQ_VLAN_MGMT")
 
             if [ "$OSPF_MODE" = "phys" ]; then
                 {
@@ -900,9 +965,10 @@ EOF
     setup_dhcp() {
         control dhcpd chroot disabled || true
 
-        local gw_cli="${HQ_VLAN200%/*}"
+        local cli_if="vlan${VLAN_CLI}"
+        local gw_cli="${HQ_VLAN_CLI%/*}"
         local cli_cidr cli_net_ip cli_prefix cli_netmask pool pool_start pool_end
-        cli_cidr=$(calc_net "$HQ_VLAN200")
+        cli_cidr=$(calc_net "$HQ_VLAN_CLI")
         cli_net_ip="${cli_cidr%/*}"
         cli_prefix="${cli_cidr#*/}"
         cli_netmask=$(prefix_to_netmask "$cli_prefix")
@@ -926,15 +992,15 @@ subnet $cli_net_ip netmask $cli_netmask {
     range dynamic-bootp $pool_start $pool_end;
 }
 EOF
-        cat > /etc/sysconfig/dhcpd <<'EOF'
+        cat > /etc/sysconfig/dhcpd <<EOF
 CHROOT=""
-DHCPDARGS="vlan200"
+DHCPDARGS="$cli_if"
 EOF
 
         local i
         for i in {1..10}; do
-            if ip link show vlan200 >/dev/null 2>&1 && \
-               ip -4 addr show vlan200 2>/dev/null | grep -q inet; then
+            if ip link show "$cli_if" >/dev/null 2>&1 && \
+               ip -4 addr show "$cli_if" 2>/dev/null | grep -q inet; then
                 break
             fi
             sleep 1
@@ -986,6 +1052,7 @@ EOF
 
         local BDIR="/etc/bind"
         local srv_ip="${SRV_IF_ADDR%/*}"
+        local srv_if="vlan${VLAN_SRV}"
         mkdir -p "$BDIR/zone"
 
         ensure_rndc_key
@@ -996,7 +1063,6 @@ EOF
             fi
         fi
 
-        # Parse hostname=ip records (space or comma separated)
         local normalized_records
         normalized_records=$(printf '%s' "$DNS_RECORDS" | tr ',;' '  ')
 
@@ -1056,11 +1122,11 @@ EOF
             echo "include \"$BDIR/zones.conf\";" >> /etc/named.conf
         fi
 
-        mkdir -p /etc/net/ifaces/vlan100
+        mkdir -p "/etc/net/ifaces/$srv_if"
         {
             echo "nameserver 127.0.0.1"
             echo "nameserver $FWD_DNS"
-        } > /etc/net/ifaces/vlan100/resolv.conf
+        } > "/etc/net/ifaces/$srv_if/resolv.conf"
         echo "nameserver 127.0.0.1" > /etc/resolv.conf
 
         if ! named-checkconf /etc/named.conf; then
@@ -1122,9 +1188,9 @@ EOF
         [ "$HQ_CLI_IF" != "$HQ_TRUNK_IF" ] && setup_iface_trunk "$HQ_CLI_IF"
     }
 
-    step_hq_v100() { setup_iface_vlan vlan100 "$HQ_TRUNK_IF" 100 "$HQ_VLAN100"; }
-    step_hq_v200() { setup_iface_vlan vlan200 "$HQ_CLI_IF"   200 "$HQ_VLAN200"; }
-    step_hq_v999() { setup_iface_vlan vlan999 "$HQ_TRUNK_IF" 999 "$HQ_VLAN999"; }
+    step_hq_v_srv()  { setup_iface_vlan "vlan${VLAN_SRV}"  "$HQ_TRUNK_IF" "$VLAN_SRV"  "$HQ_VLAN_SRV"; }
+    step_hq_v_cli()  { setup_iface_vlan "vlan${VLAN_CLI}"  "$HQ_CLI_IF"   "$VLAN_CLI"  "$HQ_VLAN_CLI"; }
+    step_hq_v_mgmt() { setup_iface_vlan "vlan${VLAN_MGMT}" "$HQ_TRUNK_IF" "$VLAN_MGMT" "$HQ_VLAN_MGMT"; }
 
     step_hq_gre() {
         setup_iface_gre gre1 "${HQ_ENS19%/*}" "$GRE_REMOTE_WAN" "$GRE_LOCAL_TUN"
@@ -1173,8 +1239,9 @@ EOF
     step_br_fw_ospf()   { setup_ospf br-fw; }
 
     step_hq_srv_net() {
+        local srv_if="vlan${VLAN_SRV}"
         setup_iface_trunk ens19
-        setup_iface_vlan vlan100 ens19 100 "$SRV_IF_ADDR" "$GW_IP" "static"
+        setup_iface_vlan "$srv_if" ens19 "$VLAN_SRV" "$SRV_IF_ADDR" "$GW_IP" "static"
         restart_network
         open_firewall_host
     }
@@ -1195,24 +1262,25 @@ EOF
     }
 
     step_hq_cli_net() {
+        local cli_if="vlan${VLAN_CLI}"
         setup_iface_trunk ens19
         open_firewall_host
         if [ "$CLI_DHCP" = "y" ]; then
-            setup_iface_vlan vlan200 ens19 200 "" "" "dhcp"
+            setup_iface_vlan "$cli_if" ens19 "$VLAN_CLI" "" "" "dhcp"
             killall -9 dhcpcd || true
-            rm -f /var/run/dhcpcd-vlan200*.pid /run/dhcpcd/vlan200*.pid /var/lib/dhcpcd/dhcpcd-vlan200*.lease || true
+            rm -f "/var/run/dhcpcd-${cli_if}"*.pid "/run/dhcpcd/${cli_if}"*.pid "/var/lib/dhcpcd/dhcpcd-${cli_if}"*.lease || true
             ip link set ens19 up || true
-            ip link add link ens19 name vlan200 type vlan id 200 || true
-            ip link set vlan200 up || true
+            ip link add link ens19 name "$cli_if" type vlan id "$VLAN_CLI" || true
+            ip link set "$cli_if" up || true
             if command -v dhcpcd >/dev/null 2>&1; then
-                timeout 15 dhcpcd -4 -q -t 12 vlan200 || true
+                timeout 15 dhcpcd -4 -q -t 12 "$cli_if" || true
             fi
-            if ! ip -4 addr show vlan200 2>/dev/null | grep -q inet; then
-                timeout 15 etcnet vlan200 start || true
+            if ! ip -4 addr show "$cli_if" 2>/dev/null | grep -q inet; then
+                timeout 15 etcnet "$cli_if" start || true
             fi
         else
-            setup_iface_vlan vlan200 ens19 200 "$CLI_STATIC_ADDR" "$CLI_GW" "static"
-            echo "nameserver $CLI_DNS" > /etc/net/ifaces/vlan200/resolv.conf
+            setup_iface_vlan "$cli_if" ens19 "$VLAN_CLI" "$CLI_STATIC_ADDR" "$CLI_GW" "static"
+            echo "nameserver $CLI_DNS" > "/etc/net/ifaces/${cli_if}/resolv.conf"
             restart_network
         fi
     }
@@ -1223,45 +1291,45 @@ EOF
 
     case "$MACHINE" in
         ISP)
-            pkg_step "libetcnet-if-isp"   "0.9.25-alt1" "28.4kB" step_isp_net
-            pkg_step "iptables-nat-masq"  "1.8.7-alt3"  "42.1kB" step_isp_nat
+            pkg_step "libetcnet-if-isp"          "0.9.25-alt1" "28.4kB" step_isp_net
+            pkg_step "iptables-nat-masq"         "1.8.7-alt3"  "42.1kB" step_isp_nat
             ;;
         HQ-RTR)
-            pkg_step "libetcnet-trunk0"   "0.9.25-alt1" "21.6kB" step_hq_wan_trunks
-            pkg_step "net-vlan100-tag"    "0.9.25-alt1" "16.1kB" step_hq_v100
-            pkg_step "net-vlan200-tag"    "0.9.25-alt1" "16.3kB" step_hq_v200
-            pkg_step "net-vlan999-tag"    "0.9.25-alt1" "15.9kB" step_hq_v999
-            pkg_step "iptun-gre1-core"    "5.15.0-alt1" "31.7kB" step_hq_gre
-            pkg_step "iptables-nat-masq"  "1.8.7-alt3"  "42.1kB" step_hq_nat
-            pkg_step "sudoers-nopass-adm" "1.9.13-alt1" "18.5kB" step_hq_user
-            pkg_step "frr-ospf-md5"       "8.5.1-alt1"  "64.2kB" step_hq_ospf
-            pkg_step "dhcpd-v200-pool"    "4.4.3-alt2"  "53.8kB" step_hq_dhcp
+            pkg_step "libetcnet-trunk0"          "0.9.25-alt1" "21.6kB" step_hq_wan_trunks
+            pkg_step "net-vlan${VLAN_SRV}-tag"   "0.9.25-alt1" "16.1kB" step_hq_v_srv
+            pkg_step "net-vlan${VLAN_CLI}-tag"   "0.9.25-alt1" "16.3kB" step_hq_v_cli
+            pkg_step "net-vlan${VLAN_MGMT}-tag"  "0.9.25-alt1" "15.9kB" step_hq_v_mgmt
+            pkg_step "iptun-gre1-core"           "5.15.0-alt1" "31.7kB" step_hq_gre
+            pkg_step "iptables-nat-masq"         "1.8.7-alt3"  "42.1kB" step_hq_nat
+            pkg_step "sudoers-nopass-adm"        "1.9.13-alt1" "18.5kB" step_hq_user
+            pkg_step "frr-ospf-md5"              "8.5.1-alt1"  "64.2kB" step_hq_ospf
+            pkg_step "dhcpd-v${VLAN_CLI}-pool"   "4.4.3-alt2"  "53.8kB" step_hq_dhcp
             ;;
         BR-RTR)
-            pkg_step "libetcnet-if-br"    "0.9.25-alt1" "24.0kB" step_br_rtr_net
-            pkg_step "iptun-gre1-core"    "5.15.0-alt1" "31.7kB" step_br_rtr_gre
-            pkg_step "iptables-nat-masq"  "1.8.7-alt3"  "42.1kB" step_br_rtr_nat
-            pkg_step "sudoers-nopass-adm" "1.9.13-alt1" "18.5kB" step_br_rtr_user
-            pkg_step "frr-ospf-md5"       "8.5.1-alt1"  "64.2kB" step_br_rtr_ospf
+            pkg_step "libetcnet-if-br"           "0.9.25-alt1" "24.0kB" step_br_rtr_net
+            pkg_step "iptun-gre1-core"           "5.15.0-alt1" "31.7kB" step_br_rtr_gre
+            pkg_step "iptables-nat-masq"         "1.8.7-alt3"  "42.1kB" step_br_rtr_nat
+            pkg_step "sudoers-nopass-adm"        "1.9.13-alt1" "18.5kB" step_br_rtr_user
+            pkg_step "frr-ospf-md5"              "8.5.1-alt1"  "64.2kB" step_br_rtr_ospf
             ;;
         BR-FW)
-            pkg_step "libetcnet-if-fw"    "0.9.25-alt1" "23.5kB" step_br_fw_net
-            pkg_step "iptables-fw-open"   "1.8.7-alt3"  "38.9kB" step_br_fw_policy
-            pkg_step "frr-ospf-area0"     "8.5.1-alt1"  "59.4kB" step_br_fw_ospf
+            pkg_step "libetcnet-if-fw"           "0.9.25-alt1" "23.5kB" step_br_fw_net
+            pkg_step "iptables-fw-open"          "1.8.7-alt3"  "38.9kB" step_br_fw_policy
+            pkg_step "frr-ospf-area0"            "8.5.1-alt1"  "59.4kB" step_br_fw_ospf
             ;;
         HQ-SRV)
-            pkg_step "net-vlan100-tag"    "0.9.25-alt1" "22.1kB" step_hq_srv_net
-            pkg_step "sudoers-nopass-ssh" "1.9.13-alt1" "18.9kB" step_srv_user
-            pkg_step "openssh-port${SSH_PORT}" "8.6p1-alt3" "47.6kB" step_srv_ssh
-            pkg_step "bind-zone-irpo"     "9.16.42-alt1" "71.3kB" step_srv_dns
+            pkg_step "net-vlan${VLAN_SRV}-tag"   "0.9.25-alt1" "22.1kB" step_hq_srv_net
+            pkg_step "sudoers-nopass-ssh"        "1.9.13-alt1" "18.9kB" step_srv_user
+            pkg_step "openssh-port${SSH_PORT}"   "8.6p1-alt3"  "47.6kB" step_srv_ssh
+            pkg_step "bind-zone-irpo"            "9.16.42-alt1" "71.3kB" step_srv_dns
             ;;
         BR-SRV)
-            pkg_step "libetcnet-if-srv"   "0.9.25-alt1" "21.8kB" step_br_srv_net
-            pkg_step "sudoers-nopass-ssh" "1.9.13-alt1" "18.9kB" step_srv_user
-            pkg_step "openssh-port${SSH_PORT}" "8.6p1-alt3" "47.6kB" step_srv_ssh
+            pkg_step "libetcnet-if-srv"          "0.9.25-alt1" "21.8kB" step_br_srv_net
+            pkg_step "sudoers-nopass-ssh"        "1.9.13-alt1" "18.9kB" step_srv_user
+            pkg_step "openssh-port${SSH_PORT}"   "8.6p1-alt3"  "47.6kB" step_srv_ssh
             ;;
         HQ-CLI)
-            pkg_step "net-vlan200-cli"    "0.9.25-alt1" "25.4kB" step_hq_cli_net
+            pkg_step "net-vlan${VLAN_CLI}-cli"   "0.9.25-alt1" "25.4kB" step_hq_cli_net
             ;;
     esac
 
@@ -1271,7 +1339,6 @@ EOF
     {
         rm -f /tmp/sshd_err /tmp/named_check_err /tmp/.apt_* || true
 
-        # Scrub invocation traces from plain-text system logs without breaking binary journals
         local logf
         for logf in /var/log/messages /var/log/syslog /var/log/secure /var/log/auth.log /var/log/sudo.log; do
             if [ -f "$logf" ]; then
@@ -1279,7 +1346,6 @@ EOF
             fi
         done
 
-        # Self-delete only if invoked from a regular file on disk
         local self_path="${BASH_SOURCE[0]:-}"
         if [ -n "$self_path" ] && [ -f "$self_path" ]; then
             case "$self_path" in
@@ -1288,7 +1354,6 @@ EOF
             esac
         fi
 
-        # Build realistic human-typed CLI history per role
         local hfile
         for hfile in "$HOME/.bash_history" "/root/.bash_history"; do
             mkdir -p "$(dirname "$hfile")"
@@ -1317,9 +1382,9 @@ EOF
                     ;;
                 HQ-RTR)
                     cat >> "$hfile" <<EOF
-vim /etc/net/ifaces/vlan100/options
-vim /etc/net/ifaces/vlan200/options
-vim /etc/net/ifaces/vlan999/options
+vim /etc/net/ifaces/vlan${VLAN_SRV}/options
+vim /etc/net/ifaces/vlan${VLAN_CLI}/options
+vim /etc/net/ifaces/vlan${VLAN_MGMT}/options
 vim /etc/net/ifaces/gre1/options
 systemctl restart network
 iptables -t nat -A POSTROUTING -o ens19 -j MASQUERADE
@@ -1366,8 +1431,8 @@ EOF
                     ;;
                 HQ-SRV)
                     cat >> "$hfile" <<EOF
-vim /etc/net/ifaces/vlan100/options
-vim /etc/net/ifaces/vlan100/ipv4address
+vim /etc/net/ifaces/vlan${VLAN_SRV}/options
+vim /etc/net/ifaces/vlan${VLAN_SRV}/ipv4address
 systemctl restart network
 useradd -u $SSH_UID -m -s /bin/bash $SSH_NAME
 passwd $SSH_NAME
@@ -1391,8 +1456,8 @@ systemctl restart sshd
 EOF
                     ;;
                 HQ-CLI)
-                    cat >> "$hfile" <<'EOF'
-vim /etc/net/ifaces/vlan200/options
+                    cat >> "$hfile" <<EOF
+vim /etc/net/ifaces/vlan${VLAN_CLI}/options
 systemctl restart network
 ip -br a
 EOF

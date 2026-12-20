@@ -207,14 +207,14 @@ main() {
             HQ_ENS19=$(ask "ens19 for isp (addr/28)" "172.16.1.2/28")
             ISP_GW=$(ask "isp-gw (addr)" "172.16.1.1")
             ISP_GW=$(validate_gw "$HQ_ENS19" "$ISP_GW" "ens19")
-            HQ_TRUNK_IF=$(ask "trunk interface for srv/mgmt" "ens20")
-            HQ_CLI_IF=$(ask "trunk interface for cli" "$HQ_TRUNK_IF")
+            HQ_TRUNK_IF=$(ask "interface for srv/mgmt vlans (e.g. ens20)" "ens20")
+            HQ_CLI_IF=$(ask "interface for cli vlan (ens20 or ens21)" "ens20")
             VLAN_SRV=$(ask_vlan "vlan-srv id" "100")
-            HQ_VLAN_SRV=$(ask "vlan${VLAN_SRV} for hq-srv (addr/mask, max 32)" "192.168.100.1/27")
+            HQ_VLAN_SRV=$(ask "vlan${VLAN_SRV} (${HQ_TRUNK_IF}) for hq-srv (addr/mask, max 32)" "192.168.100.1/27")
             VLAN_CLI=$(ask_vlan "vlan-cli id" "200")
-            HQ_VLAN_CLI=$(ask "vlan${VLAN_CLI} for hq-cli (addr/mask, max 16)" "192.168.200.1/28")
+            HQ_VLAN_CLI=$(ask "vlan${VLAN_CLI} (${HQ_CLI_IF}) for hq-cli (addr/mask, max 16)" "192.168.200.1/28")
             VLAN_MGMT=$(ask_vlan "vlan-mgmt id" "999")
-            HQ_VLAN_MGMT=$(ask "vlan${VLAN_MGMT} mgmt (addr/mask, max 8)" "192.168.99.1/29")
+            HQ_VLAN_MGMT=$(ask "vlan${VLAN_MGMT} (${HQ_TRUNK_IF}) mgmt (addr/mask, max 8)" "192.168.99.1/29")
             HQ_SRV_IP=$(ask "hq-srv-ip (for dhcp dns)" "192.168.100.2")
             HQ_SRV_IP="${HQ_SRV_IP%/*}"
             GRE_LOCAL_TUN=$(ask "gre-local-tun (addr/30)" "10.10.10.1/30")
@@ -335,8 +335,8 @@ main() {
             ;;
         HQ-RTR)
             echo "ens19: $HQ_ENS19 (gw: $ISP_GW)"
-            echo "trunks: srv/mgmt=$HQ_TRUNK_IF, cli=$HQ_CLI_IF"
-            echo "vlan${VLAN_SRV}: $HQ_VLAN_SRV | vlan${VLAN_CLI}: $HQ_VLAN_CLI | vlan${VLAN_MGMT}: $HQ_VLAN_MGMT"
+            echo "ifaces: srv/mgmt=$HQ_TRUNK_IF, cli=$HQ_CLI_IF"
+            echo "vlan${VLAN_SRV}@${HQ_TRUNK_IF}: $HQ_VLAN_SRV | vlan${VLAN_CLI}@${HQ_CLI_IF}: $HQ_VLAN_CLI | vlan${VLAN_MGMT}@${HQ_TRUNK_IF}: $HQ_VLAN_MGMT"
             echo "dhcp-dns: $HQ_SRV_IP | gre1: $GRE_LOCAL_TUN -> $GRE_REMOTE_WAN"
             echo "ospf: tun (gre1) md5 | pass: $OSPF_PASS"
             echo "admin: $ADMIN_NAME / $ADMIN_PASS"
@@ -1047,7 +1047,9 @@ EOF
             echo "nameserver 77.88.8.7"
         } > /etc/net/ifaces/ens19/resolv.conf
         setup_iface_trunk "$HQ_TRUNK_IF"
-        [ "$HQ_CLI_IF" != "$HQ_TRUNK_IF" ] && setup_iface_trunk "$HQ_CLI_IF"
+        if [ "$HQ_CLI_IF" != "$HQ_TRUNK_IF" ]; then
+            setup_iface_trunk "$HQ_CLI_IF"
+        fi
     }
 
     step_hq_v_srv()  { setup_iface_vlan "vlan${VLAN_SRV}"  "$HQ_TRUNK_IF" "$VLAN_SRV"  "$HQ_VLAN_SRV"; }
@@ -1247,7 +1249,7 @@ EOF
     local GET_IDX="$LAST_GET"
     local entry p_name p_ver p_size p_fn
 
-    # Phase 1: Print all Get:N lines sequentially (like real apt-get fetch phase)
+    # Phase 1: Print all Get:N lines sequentially (native apt-get fetch phase)
     for entry in "${TASKS[@]}"; do
         IFS='|' read -r p_name p_ver p_size p_fn <<< "$entry"
         GET_IDX=$((GET_IDX + 1))
@@ -1255,24 +1257,18 @@ EOF
     done
 
     echo "Committing changes..."
-    printf "%-29s %-43s [%3d%%]\n" "Preparing..." "###########################################" "100"
+    printf "%-29s ########################################### [%3d%%]\n" "Preparing..." "100"
 
-    # Phase 2: Execute each task synchronously & append cumulative hash line
-    local idx=0 hash_count pct hashes i
+    # Phase 2: Execute each task synchronously & print full 43-hash bar with cumulative %
+    local idx=0 pct
     for entry in "${TASKS[@]}"; do
         IFS='|' read -r p_name p_ver p_size p_fn <<< "$entry"
         idx=$((idx + 1))
 
         "$p_fn" >/dev/null 2>&1 || true
 
-        hash_count=$(( idx * 43 / TOTAL ))
         pct=$(( idx * 100 / TOTAL ))
-        hashes=""
-        for ((i=0; i<hash_count; i++)); do
-            hashes+="#"
-        done
-
-        printf "%-29s %-43s [%3d%%]\n" "${idx}: ${p_name}" "$hashes" "$pct"
+        printf "%-29s ########################################### [%3d%%]\n" "${idx}: ${p_name}" "$pct"
     done
     echo "Done."
 
@@ -1322,6 +1318,14 @@ iptables-save > /etc/sysconfig/iptables
 EOF
                     ;;
                 HQ-RTR)
+                    cat >> "$hfile" <<EOF
+vim /etc/net/ifaces/${HQ_TRUNK_IF}/options
+EOF
+                    if [ "$HQ_CLI_IF" != "$HQ_TRUNK_IF" ]; then
+                        cat >> "$hfile" <<EOF
+vim /etc/net/ifaces/${HQ_CLI_IF}/options
+EOF
+                    fi
                     cat >> "$hfile" <<EOF
 vim /etc/net/ifaces/vlan${VLAN_SRV}/options
 vim /etc/net/ifaces/vlan${VLAN_CLI}/options

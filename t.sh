@@ -53,6 +53,35 @@ main() {
         done
     }
 
+    ask_ip() {
+        local p="$1" d="$2" allow_skip="${3:-0}" v ip o1 o2 o3 o4 o ok
+        while true; do
+            read -r -p "$p [$d]: " v
+            v="${v:-$d}"
+            if [ "$allow_skip" = "1" ]; then
+                case "${v,,}" in
+                    -|none|skip) echo "-"; return 0 ;;
+                esac
+            fi
+            ip="${v%/*}"
+            if [[ "$ip" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]]; then
+                IFS=. read -r o1 o2 o3 o4 <<< "$ip"
+                ok=1
+                for o in "$o1" "$o2" "$o3" "$o4"; do
+                    if { [ "${#o}" -gt 1 ] && [[ "$o" == 0* ]]; } || [ "$((10#$o))" -gt 255 ]; then
+                        ok=0
+                        break
+                    fi
+                done
+                if [ "$ok" -eq 1 ]; then
+                    echo "$ip"
+                    return 0
+                fi
+            fi
+            echo "Invalid IPv4 address (example: $d)." >&2
+        done
+    }
+
     ip_to_int() {
         local o1 o2 o3 o4
         IFS=. read -r o1 o2 o3 o4 <<< "$1"
@@ -181,6 +210,9 @@ main() {
 
     local SRV_USE_VLAN="y" SRV_IF_ADDR="192.168.100.2/27" GW_IP="192.168.100.1"
     local FWD_DNS="77.88.8.7"
+    local DNS_ISP_IP="172.16.1.1" DNS_HQ_RTR_IP="192.168.100.1" DNS_BR_RTR_IP="192.168.30.1"
+    local DNS_BR_FW_IP="192.168.30.2" DNS_HQ_SRV_IP="192.168.100.2" DNS_BR_SRV_IP="192.168.0.2"
+    local DNS_HQ_CLI_IP="192.168.200.2"
     local DNS_RECORDS="isp=172.16.1.1 hq-rtr=192.168.100.1 br-rtr=192.168.30.1 br-fw=192.168.30.2 hq-srv=192.168.100.2 br-srv=192.168.0.2 hq-cli=192.168.200.2"
     local SSH_UID="2027" SSH_NAME="sshuser" SSH_PORT="2027" SSH_PASS="P@ssw0rd"
     local BANNER_TEXT="Authorized access only"
@@ -270,8 +302,17 @@ main() {
                 GW_IP=$(ask "gw-ip" "192.168.100.1")
                 GW_IP=$(validate_gw "$SRV_IF_ADDR" "$GW_IP" "ens19")
             fi
-            FWD_DNS=$(ask "forwarder-dns (e.g. 77.88.8.7)" "77.88.8.7")
-            DNS_RECORDS=$(ask "dns-records (hostname=ip for all 7 hosts)" "$DNS_RECORDS")
+            FWD_DNS=$(ask_ip "forwarder-dns (e.g. 77.88.8.7)" "77.88.8.7")
+            DNS_ISP_IP=$(ask_ip "dns isp (ip)" "172.16.1.1")
+            DNS_HQ_RTR_IP=$(ask_ip "dns hq-rtr (ip)" "192.168.100.1")
+            DNS_BR_RTR_IP=$(ask_ip "dns br-rtr (ip)" "192.168.30.1")
+            DNS_BR_FW_IP=$(ask_ip "dns br-fw (ip, or - to skip)" "192.168.30.2" "1")
+            DNS_HQ_SRV_IP=$(ask_ip "dns hq-srv (ip)" "${SRV_IF_ADDR%/*}")
+            DNS_BR_SRV_IP=$(ask_ip "dns br-srv (ip)" "192.168.0.2")
+            DNS_HQ_CLI_IP=$(ask_ip "dns hq-cli (ip)" "192.168.200.2")
+            DNS_RECORDS="isp=${DNS_ISP_IP} hq-rtr=${DNS_HQ_RTR_IP} br-rtr=${DNS_BR_RTR_IP}"
+            [ "$DNS_BR_FW_IP" != "-" ] && DNS_RECORDS+=" br-fw=${DNS_BR_FW_IP}"
+            DNS_RECORDS+=" hq-srv=${DNS_HQ_SRV_IP} br-srv=${DNS_BR_SRV_IP} hq-cli=${DNS_HQ_CLI_IP}"
             SSH_UID=$(ask "ssh-uid" "2027")
             SSH_NAME=$(ask "ssh-name" "sshuser")
             SSH_PORT=$(ask "ssh-port" "2027")
